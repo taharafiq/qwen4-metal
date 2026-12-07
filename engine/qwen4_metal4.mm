@@ -3,6 +3,7 @@
 
 #include "gguf.hpp"
 #include "repack.hpp"
+#include "qwen4_vision.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -157,6 +158,7 @@ struct QSABatchPrepParams {
     uint32_t pos0;
     uint32_t max_seq;
     uint32_t B;
+    int32_t  rope_delta;
 };
 
 struct PFGemmParams {
@@ -887,6 +889,12 @@ struct Qwen4Engine {
     uint64_t spec_emitted = 0;
     uint64_t spec_depth_acc[8] = {};
     double   spec_ms_draft = 0, spec_ms_verify = 0, spec_ms_commit = 0, spec_ms_refresh = 0;
+
+    // Track E: Native Zero-Dependency Metal 4.0 NAX Vision Engine (mmproj-F16.gguf)
+    Qwen4VisionEngine vision;
+    std::vector<float> last_vis_embeds;
+    uint32_t last_vis_mh = 0, last_vis_mw = 0;
+    double   last_vis_ms = 0.0;
 
     // Persistent Recurrent & KV State Buffers (reset per sequence)
     id<MTLBuffer> buf_ple_conv_hist = nil;         // [9 * 8192] F32
@@ -1751,9 +1759,14 @@ struct Qwen4Engine {
         if (mtp_pos >= max_seq) throw std::runtime_error("MTP pos exceeded max_seq");
         const MTPWeights& M = hdr.mtp;
         const LayerWeights& L = M.layer;
-        int32_t rpos = (int32_t)mtp_pos + mtp_pos_offset;
+        int32_t rope_delta = next_text_pos - (int32_t)tok_history.size();
+        int32_t rpos_t = ((mtp_pos < pos_t_hist.size()) ? pos_t_hist[mtp_pos] : ((int32_t)mtp_pos + rope_delta)) + mtp_pos_offset;
+        int32_t rpos_h = ((mtp_pos < pos_h_hist.size()) ? pos_h_hist[mtp_pos] : ((int32_t)mtp_pos + rope_delta)) + mtp_pos_offset;
+        int32_t rpos_w = ((mtp_pos < pos_w_hist.size()) ? pos_w_hist[mtp_pos] : ((int32_t)mtp_pos + rope_delta)) + mtp_pos_offset;
         uint32_t blk_start = (mtp_pos >> 2) << 2;
-        int32_t pool_rpos = (int32_t)blk_start + mtp_pos_offset;
+        int32_t pool_t = ((blk_start < pos_t_hist.size()) ? pos_t_hist[blk_start] : ((int32_t)blk_start + rope_delta)) + mtp_pos_offset;
+        int32_t pool_h = ((blk_start < pos_h_hist.size()) ? pos_h_hist[blk_start] : ((int32_t)blk_start + rope_delta)) + mtp_pos_offset;
+        int32_t pool_w = ((blk_start < pos_w_hist.size()) ? pos_w_hist[blk_start] : ((int32_t)blk_start + rope_delta)) + mtp_pos_offset;
 
         // 0. 1-microsecond GPU IQ4_NL token embedding gather
         [enc setComputePipelineState:pso_gpu_tok_emb_iq4nl];
@@ -1786,7 +1799,7 @@ struct Qwen4Engine {
         encode_hc_mix(enc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up);
         encode_gemv(enc, L.qsa_qkv_idx, buf_mixed, buf_qkvz_ba);
 
-        QSAPrepParams qpp{mtp_pos, rpos, rpos, rpos, pool_rpos, pool_rpos, pool_rpos, max_seq};
+        QSAPrepParams qpp{mtp_pos, rpos_t, rpos_h, rpos_w, pool_t, pool_h, pool_w, max_seq};
         [enc setComputePipelineState:pso_qsa_prep];
         [enc setBuffer:buf_qkvz_ba offset:0 atIndex:0];
         [enc setBuffer:weight_bufs[L.qsa_q_norm.buf_idx]  offset:L.qsa_q_norm.q_off atIndex:1];
@@ -2043,7 +2056,8 @@ struct Qwen4Engine {
             [enc setBytes:&B length:sizeof(uint32_t) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(D / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            QSABatchPrepParams qbp{pos0, max_seq, B};
+            int32_t rope_delta = pos_t_hist[pos0] - (int32_t)pos0;
+            QSABatchPrepParams qbp{pos0, max_seq, B, rope_delta};
             uint32_t max_slots = B * k_eff;
 
             for (int il = 0; il < (int)N_LAYERS; ++il) {
@@ -3829,6 +3843,40 @@ int32_t qwen4_prefill_embeds(void* handle, const int32_t* tokens, uint32_t n_tok
 
 uint32_t qwen4_last_prefix_hit(void* handle) {
     return static_cast<Qwen4Engine*>(handle)->last_prefix_hit;
+}
+
+int qwen4_load_vision(void* handle, const char* mmproj_path, const char* vision_metal_path) {
+    try {
+        auto* eng = static_cast<Qwen4Engine*>(handle);
+        eng->vision.init(eng->device, eng->queue, mmproj_path,
+                         vision_metal_path ? vision_metal_path : "engine/qwen4_vision_nax.metal");
+        return 1;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[qwen4_load_vision error] %s\n", e.what());
+        return 0;
+    }
+}
+
+const float* qwen4_encode_image(
+        void* handle,
+        const uint8_t* img_bytes,
+        uint32_t n_bytes,
+        uint32_t* out_mh,
+        uint32_t* out_mw,
+        double* out_ms) {
+    try {
+        auto* eng = static_cast<Qwen4Engine*>(handle);
+        eng->vision.encode_image_bytes(
+            img_bytes, (size_t)n_bytes,
+            eng->last_vis_embeds, eng->last_vis_mh, eng->last_vis_mw, eng->last_vis_ms);
+        if (out_mh) *out_mh = eng->last_vis_mh;
+        if (out_mw) *out_mw = eng->last_vis_mw;
+        if (out_ms) *out_ms = eng->last_vis_ms;
+        return eng->last_vis_embeds.data();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[qwen4_encode_image error] %s\n", e.what());
+        return nullptr;
+    }
 }
 
 uint32_t qwen4_spec_round(void* handle, int32_t cur_tok, uint32_t n_draft, uint32_t k_verify, uint32_t k_draft, int32_t* out_toks) {

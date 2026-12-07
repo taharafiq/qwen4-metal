@@ -9,6 +9,7 @@ reasoning_effort (off/low/high/xhigh), <think> streaming parser, and
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import json
 import math
@@ -28,9 +29,37 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from gguf_tokenizer import GGUFBpeTokenizer  # noqa: E402
 
-DEFAULT_MODEL = "/Users/taha/local-models/qwen4/gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+DEFAULT_MODEL  = "/Users/taha/local-models/qwen4/gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+DEFAULT_MMPROJ = "/Users/taha/local-models/qwen4/gguf/mmproj-F16.gguf"
 STOP_TOKEN_IDS = {248044, 248046}  # <|endoftext|>, <|im_end|>
-THINK_END_ID = 248069              # </think>
+THINK_END_ID   = 248069            # </think>
+IMAGE_PAD_ID   = 248056            # <|image_pad|>
+
+
+def extract_message_images(messages: list[dict]) -> list[bytes]:
+    imgs: list[bytes] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t not in ("image", "image_url"):
+                continue
+            url = item.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url", "")
+            elif not isinstance(url, str):
+                url = item.get("url") or item.get("image") or ""
+            if url.startswith("data:") and "," in url:
+                imgs.append(base64.b64decode(url.split(",", 1)[1]))
+            elif url.startswith("file://"):
+                imgs.append(Path(url[7:]).read_bytes())
+            elif url and os.path.isfile(url):
+                imgs.append(Path(url).read_bytes())
+    return imgs
 
 
 def _render_content(content: Any) -> str:
@@ -170,6 +199,7 @@ class Metal4Runtime:
         quant: str,
         max_seq: int,
         metal_path: str,
+        mmproj_path: str | None = None,
         mtp: int = 2,
         k_verify: int = 8,
         k_draft: int = 8,
@@ -204,6 +234,28 @@ class Metal4Runtime:
         self.lib.qwen4_prefill_cached.restype = ctypes.c_int32
         self.lib.qwen4_last_prefix_hit.argtypes = [ctypes.c_void_p]
         self.lib.qwen4_last_prefix_hit.restype = ctypes.c_uint32
+        self.lib.qwen4_prefill_embeds.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        self.lib.qwen4_prefill_embeds.restype = ctypes.c_int32
+        self.lib.qwen4_load_vision.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        self.lib.qwen4_load_vision.restype = ctypes.c_int
+        self.lib.qwen4_encode_image.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        self.lib.qwen4_encode_image.restype = ctypes.POINTER(ctypes.c_float)
         self.lib.qwen4_spec_round.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -242,6 +294,11 @@ class Metal4Runtime:
         self.k_draft = k_draft
         self.ngram = ngram
         self.lib.qwen4_set_ngram(self.handle, 1 if ngram else 0)
+        self.has_vision = False
+        if mmproj_path and os.path.isfile(mmproj_path):
+            vis_metal = str(REPO_ROOT / "engine" / "qwen4_vision_nax.metal")
+            ok = self.lib.qwen4_load_vision(self.handle, mmproj_path.encode(), vis_metal.encode())
+            self.has_vision = bool(ok)
         self.lock = threading.Lock()
         self._last_prompt_str = ""
         self._last_prompt_ids: list[int] = []
@@ -321,16 +378,89 @@ class Metal4Runtime:
         top_p: float,
         top_k: int,
         in_thinking: bool,
+        images: list[bytes] | None = None,
         on_piece=None,
     ) -> dict[str, Any]:
         with self.lock:
+            vision_ms = 0.0
+            ext_emb_arr = None
+            ext_mask_arr = None
+            ext_pos_arr = None
+
+            if images:
+                if not self.has_vision:
+                    raise RuntimeError("Vision requested but mmproj not loaded")
+                encoded_imgs: list[tuple[int, int, bytes]] = []
+                for ib in images:
+                    mh = ctypes.c_uint32(0)
+                    mw = ctypes.c_uint32(0)
+                    vms = ctypes.c_double(0.0)
+                    raw_buf = (ctypes.c_uint8 * len(ib)).from_buffer_copy(ib)
+                    ptr = self.lib.qwen4_encode_image(
+                        self.handle, raw_buf, len(ib), ctypes.byref(mh), ctypes.byref(mw), ctypes.byref(vms)
+                    )
+                    if not ptr:
+                        raise RuntimeError("qwen4_encode_image failed")
+                    vision_ms += float(vms.value)
+                    n_tok = int(mh.value) * int(mw.value)
+                    encoded_imgs.append((int(mh.value), int(mw.value), ctypes.string_at(ptr, n_tok * 2048 * 4)))
+
+                # Expand <|image_pad|> tokens + build exact 3D mRoPE (pt, ph, pw) + external embeddings!
+                exp_ids: list[int] = []
+                pos_thw: list[int] = []
+                mask_list: list[int] = []
+                img_idx = 0
+                cur_t = 0
+                for tid in prompt_ids:
+                    if tid == IMAGE_PAD_ID and img_idx < len(encoded_imgs):
+                        mh_i, mw_i, _ = encoded_imgs[img_idx]
+                        t0 = cur_t
+                        for r in range(mh_i):
+                            for c in range(mw_i):
+                                exp_ids.append(IMAGE_PAD_ID)
+                                pos_thw.extend((t0, t0 + r, t0 + c))
+                                mask_list.append(1)
+                        cur_t = t0 + max(mh_i, mw_i)
+                        img_idx += 1
+                    else:
+                        exp_ids.append(tid)
+                        pos_thw.extend((cur_t, cur_t, cur_t))
+                        mask_list.append(0)
+                        cur_t += 1
+
+                n_tot = len(exp_ids)
+                emb_buf = bytearray(n_tot * 2048 * 4)
+                pos_cursor = 0
+                img_idx = 0
+                for tid in prompt_ids:
+                    if tid == IMAGE_PAD_ID and img_idx < len(encoded_imgs):
+                        mh_i, mw_i, ebytes = encoded_imgs[img_idx]
+                        nt = mh_i * mw_i
+                        start_b = pos_cursor * 2048 * 4
+                        emb_buf[start_b : start_b + len(ebytes)] = ebytes
+                        pos_cursor += nt
+                        img_idx += 1
+                    else:
+                        pos_cursor += 1
+
+                prompt_ids = exp_ids
+                ext_emb_arr  = (ctypes.c_float * (n_tot * 2048)).from_buffer(emb_buf)
+                ext_mask_arr = (ctypes.c_uint8 * n_tot)(*mask_list)
+                ext_pos_arr  = (ctypes.c_int32 * (n_tot * 3))(*pos_thw)
+
             t_pf0 = time.monotonic()
             n_prompt = len(prompt_ids)
             use_spec = (self.mtp > 0 and temperature == 0.0)
             next_tok = 0
             lm_mode = 2 if temperature > 0.0 else 1
 
-            if use_spec:
+            if ext_emb_arr is not None:
+                arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+                next_tok = int(self.lib.qwen4_prefill_embeds(
+                    self.handle, arr, n_prompt, ext_emb_arr, ext_mask_arr, ext_pos_arr,
+                    1 if use_spec else 0, self.k_draft
+                ))
+            elif use_spec:
                 arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
                 next_tok = int(self.lib.qwen4_prefill_cached(self.handle, arr, n_prompt, 1, self.k_draft))
             elif temperature == 0.0 and self.quant != "q8a":
@@ -441,6 +571,7 @@ class Metal4Runtime:
                     "prompt_n": n_prompt,
                     "prompt_n": max(1, n_prompt - cache_hit),
                     "cache_n": cache_hit,
+                    "vision_ms": round(vision_ms, 2),
                     "prompt_ms": round(prompt_ms, 2),
                     "prompt_per_second": round(pf_tps, 2),
                     "predicted_n": n_gen,
@@ -506,14 +637,15 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             top_k = int(req.get("top_k", 20))
             stream = bool(req.get("stream", False))
 
+            images = extract_message_images(messages)
             prompt_str = render_qwen4_prompt(messages, tools=tools, effort=effort)
-            prompt_ids = rt.encode_prompt_cached(prompt_str)
+            prompt_ids = rt.tok.encode(prompt_str, parse_special=True) if images else rt.encode_prompt_cached(prompt_str)
             in_thinking = (effort != "off")
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
             if not stream:
-                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking)
+                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images)
                 msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
                 if res["reasoning"]:
                     msg["reasoning_content"] = res["reasoning"]
@@ -577,7 +709,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
 
-            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, on_piece=on_piece)
+            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images, on_piece=on_piece)
 
             if has_tools:
                 final_delta: dict[str, Any] = {}
@@ -617,6 +749,8 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--mmproj", default=DEFAULT_MMPROJ)
+    ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--quant", default="q4a_lm8",
                     choices=["q8a", "q4a_lm8", "q4a", "q4a_moelm2", "q4a_moemix", "q4a_moelm3"])
     ap.add_argument("--ctx", type=int, default=8192)
@@ -635,6 +769,7 @@ def main():
         args.quant,
         args.ctx,
         args.metal,
+        mmproj_path=(None if args.no_vision else args.mmproj),
         mtp=args.mtp,
         k_verify=args.k_verify,
         k_draft=args.k_draft,

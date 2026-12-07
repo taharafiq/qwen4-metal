@@ -133,3 +133,20 @@ Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` wa
   - `50.2K` cold prefill: **`1,815.6 tok/s`** vs `llama.cpp` `1,405.8 tok/s` (**1.29× faster**, needle `ZEPHYR-9184` exact!)
   - Warm Turn-2 TTFT: **`51.4 ms`** (`1.2K`, `1,189` cached) and **`66.0 ms`** (`50.2K`, `50,163` cached) vs `llama.cpp` `91.3–94.9 ms` (**1.44–1.78× faster**)
 - **Decision:** **PROMOTED**! Next: **Track E (`EXP-011`) — Native Zero-Dependency Metal 4.0 NAX Vision (`mmproj-F16.gguf`)**.
+
+### EXP-011 — Native Zero-Dependency Metal 4.0 NAX Vision (`mmproj-F16.gguf`) (**PROMOTED**)
+- **Date:** 2026-12-07
+- **Architecture (`engine/qwen4_vision_nax.metal` + `engine/qwen4_vision.hpp` + `scripts/metal4_server.py`):**
+  1. **Zero-Dependency Native Pipeline:** Loads `mmproj-F16.gguf` (`447M`, `897.5 MB`, 27-layer ViT, `D=1152, FF=4304, H=16, HD=72, patch=16, 48×48` pos embed, `2×2` `qwen3vl_merger -> 2048`) directly via `GGUFModel` mmap, pre-summing the 3D conv temporal frames (`v.patch_embd.weight + v.patch_embd.weight.1`) into FP16 at load time (`855 ms` startup).
+  2. **Apple `ImageIO` + `CoreGraphics` Smart Resize:** Decodes PNG/JPEG/WebP natively with `kCGInterpolationHigh` and round-to-even factor-32 smart resize matching `llama.cpp` `mtmd` to the exact token count (`343, 821, 716, 748, 934`).
+  3. **Metal 4.0 Hardware NAX ViT + Bidirectional `HD=72` FlashAttention:** Executes all 27 ViT blocks + `v.post_ln` + `2×2` merger + `mm.0/mm.2` in ONE command buffer using coalesced-epilogue `mpp::tensor_ops::matmul2d` NAX GEMMs, Qwen3-VL NeoX half-split 2D Vision RoPE (kept FP32 pre-RoPE after an FP16 QKV experiment caused a single OCR digit flip `904 -> 804`), and split `64+16` NAX `P@V` FlashAttention with zero padding.
+  4. **Exact 3D mRoPE + Content-Hash LRU Image Cache:** Propagates `rope_delta` through `QSABatchPrepParams` and `blk.40` MTP so speculative decode after vision images maintains full 3D mRoPE accuracy (`211.6 tok/s` multimodal decode!). 8-slot FNV-1a image cache + `TokenKey` embedding hashing deliver `0.2 ms` vision reuse and `1044/1075` GPU KV prefix hits on Turn 2.
+- **Results (`results/exp011_nax_vision_vis6.json`, `6/6 (100.0%)` PASS):**
+  - `vis_ticket_640` (`640×480`): **`48.5 ms`** vision / **`191.4 ms`** TTFT vs `llama.cpp` `431.1 ms` (**2.25× faster TTFT**, `QX-749, B14, KESTREL-904` exact!)
+  - `vis_chart_1024` (`1024×768`): **`127.4 ms`** vision / **`405.2 ms`** TTFT vs `llama.cpp` `1,152.3 ms` (**2.84× faster!**)
+  - `vis_code_1024` (`1024×680`): **`95.3 ms`** vision / **`342.3 ms`** TTFT vs `llama.cpp` `988.4 ms` (**2.89× faster!**)
+  - `vis_invoice_800` (`800×900`): **`125.0 ms`** vision / **`381.1 ms`** TTFT vs `llama.cpp` `1,040.6 ms` (**2.73× faster!**)
+  - `vis_diagram_1280` (`1280×720`): **`161.5 ms`** vision / **`479.2 ms`** TTFT vs `llama.cpp` `1,222.5 ms` (**2.55× faster!**)
+  - `vis_warm_turn2`: **`0.2 ms`** vision (cache hit) / **`59.5 ms`** TTFT (`1,044/1,075` prefix cache!) vs `llama.cpp` `164.5 ms` (**2.76× faster!**)
+  - **Mean Cold Vision TTFT:** **`359.8 ms`** vs `967.0 ms` (**2.69× faster!**) | **Multimodal Decode:** **`211.6 tok/s`** mean (`221.9` peak) vs `102.3 tok/s` (**2.07× faster!**)
+- **Decision:** **PROMOTED**!

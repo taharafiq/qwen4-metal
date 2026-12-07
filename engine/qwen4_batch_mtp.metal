@@ -800,6 +800,7 @@ struct QSABatchPrepParams {
     uint pos0;
     uint max_seq;
     uint B;
+    int  rope_delta;
 };
 
 kernel void qsa_prep_kv_batch_kernel(
@@ -826,7 +827,7 @@ kernel void qsa_prep_kv_batch_kernel(
 
     for (uint b = 0; b < P.B; ++b) {
         const uint pos = P.pos0 + b;
-        const int  pi  = (int)pos;
+        const int  pi  = (int)pos + P.rope_delta;
         const device float* in_b = qkv_idx + b * 9856;
 
         if (tg < 16) {
@@ -909,7 +910,7 @@ kernel void qsa_prep_kv_batch_kernel(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid < 128) s_vec[tid] = avg * s_inv * w_ik_norm[tid];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid < 32) { int pp = (int)base_p; apply_imrope_pair(s_vec, tid, 32, pp, pp, pp); }
+                if (tid < 32) { int pp = (int)base_p + P.rope_delta; apply_imrope_pair(s_vec, tid, 32, pp, pp, pp); }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tid < 128) ik_pool[(ulong)blk * 128 + tid] = half(s_vec[tid]);
             }
