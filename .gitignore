@@ -1,0 +1,9 @@
+build/
+models/
+*.gguf
+*.dylib
+*.o
+__pycache__/
+*.pyc
+.DS_Store
+*.log
