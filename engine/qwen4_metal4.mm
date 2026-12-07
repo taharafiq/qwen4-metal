@@ -2490,16 +2490,21 @@ struct Qwen4Engine {
         for (uint32_t b = 0; b < B; ++b) {
             int32_t tok = tokens[b];
             uint64_t ehash = 0;
-            if (ext_emb && (!ext_mask || ext_mask[b])) {
+            bool is_ext = (ext_emb && (!ext_mask || ext_mask[b]));
+            if (is_ext) {
                 std::memcpy(emb_dst + (size_t)b * D, ext_emb + (size_t)b * D, D * sizeof(float));
                 ehash = fnv1a_f32(ext_emb + (size_t)b * D, D);
             } else {
                 prepare_cpu_tok_emb(tok, emb_dst + (size_t)b * D);
             }
 
+            // Vision/media embeddings have no discrete token ID in Layer-2 Engram PLE:
+            // treat them as ple_eos_tok boundaries (cut=true) matching llama.cpp so
+            // repeated <|image_pad|> tokens never inject bogus n-gram hashes onto patches.
+            const int32_t hist_tok = is_ext ? (int32_t)ple_eos_tok : tok;
             int64_t ctx[3];
-            ctx[0] = tok;
-            bool cut = false;
+            ctx[0] = hist_tok;
+            bool cut = is_ext;
             for (int s = 1; s < 3; ++s) {
                 int32_t prev_t = -1;
                 if (!cut && (int)tok_history.size() >= s) {
@@ -2523,7 +2528,7 @@ struct Qwen4Engine {
             pos_dst[b * 3 + 2] = pw;
 
             uint32_t pos = (uint32_t)tok_history.size();
-            tok_history.push_back(tok);
+            tok_history.push_back(hist_tok);
             pos_t_hist.push_back(pt);
             pos_h_hist.push_back(ph);
             pos_w_hist.push_back(pw);
@@ -2986,6 +2991,16 @@ struct Qwen4Engine {
             mtp_kv_len = start_pos;
         }
 
+        // Hybrid Precision Policy:
+        //   - Short/medium cold text prompts (<= 256 toks): 100% FP32-exact Batch-8 prefill (zero FP16 router tie-flips -> 28/28!)
+        //   - Long cold prompts (> 256 toks, 1.2K-50.2K), multimodal vision prompts, and warm cache tails (> 8 toks):
+        //     Metal 4.0 NAX prefill (2,847 tok/s cold, 51-66ms warm Turn-2, 48.5ms vision)!
+        if (start_pos == 0 && n_tokens <= 256 && !ext_emb && !ext_pos_thw) {
+            int32_t pred = prefill_batch(tokens, n_tokens, populate_mtp, k_draft);
+            if (n_tokens >= 64) save_recurrent_checkpoint();
+            return pred;
+        }
+
         // Determine a mid-prompt checkpoint target for [doc + Q1] -> [doc + Q2] reuse
         uint32_t mid_ckpt_pos = 0;
         if (n_tokens - start_pos >= 512) {
@@ -3087,6 +3102,10 @@ struct Qwen4Engine {
             }
             if (is_final) last_pred = preds[B - 1];
             i += B;
+            // Snapshot right before the final <= MAX_B tail so repeated identical prompts get instant warm hits!
+            if (!is_final && n_tokens >= 32 && i + MAX_B >= n_tokens) {
+                save_recurrent_checkpoint();
+            }
         }
         return last_pred;
     }

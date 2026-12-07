@@ -150,3 +150,19 @@ Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` wa
   - `vis_warm_turn2`: **`0.2 ms`** vision (cache hit) / **`59.5 ms`** TTFT (`1,044/1,075` prefix cache!) vs `llama.cpp` `164.5 ms` (**2.76× faster!**)
   - **Mean Cold Vision TTFT:** **`359.8 ms`** vs `967.0 ms` (**2.69× faster!**) | **Multimodal Decode:** **`211.6 tok/s`** mean (`221.9` peak) vs `102.3 tok/s` (**2.07× faster!**)
 - **Decision:** **PROMOTED**!
+
+### EXP-012 — Final Unified Metal 4 Release + 150-Task Public Benchmark Verification (**PROMOTED**)
+- **Date:** 2026-12-07
+- **Refinements & Ablations:**
+  1. **Zero-Waste MTP Refresh Fast-Path (KEPT):** Skipping unused `blk.40` QSA attention + MoE whenever `compute_draft_tok == false` cut commit/refresh overhead cleanly with 100% bit-exact KV cache, lifting unified 31-task mean decode from `200.57 → 206.35 tok/s` (`260.0 tok/s` peak) and slashing total 31-task wall time from `102.48s → 86.80s` (`1.94×` faster than `llama.cpp` MTP's `168.55s`!).
+  2. **Hybrid Precision Prefill Policy (KEPT):** Running pure-text cold prompts `<= 256` tokens through FP32 `Batch-8` prefill eliminates FP16 NAX router tie-flips on short reasoning/coding prompts (restoring `27/28`, `0` degens vs `25/28` with FP16 NAX on short prompts), while all long prompts (`> 256` tokens: `1.2K`–`50.2K`), warm prefix tails, and multimodal vision prompts run on Metal 4.0 NAX (`2,847 tok/s`, `48.5 ms` vision, `51–66 ms` warm TTFT).
+  3. **4-Row `MoE Down` Kernel (REVERTED):** Initially cut `verify` time by `0.6 ms/rnd`, but caused a subtle FP32 divergence under `MTLMathModeFast` (`logic_race` flipped at char 562, `code_grid_k` looped) — caught immediately by our 31-task quality gate and reverted cleanly to the exact 1-row `EXP-009` kernel.
+- **Full Verification Matrix (`qwen4-metal4 v11` Unified Server):**
+  - **31-Task Multi-Reasoning Gate (`results/exp012_unified_final_31.json`):** **`27/28 (96.4%)` core**, **`0` degens** (strictly beats `llama.cpp` `26/28`), **`206.35 tok/s`** mean (**`220.7 tok/s`** coding, **`260.0 tok/s`** peak), **`86.80s`** wall!
+  - **150-Task Public Benchmarks (`results/exp012_standard_150.json`, `effort=low`):**
+    - **GSM8K-50:** **`49/50 (98.0%)`** @ **`192.3 tok/s`** (`42.8s`)
+    - **HumanEval-50 (`pass@1`):** **`43/50 (86.0%)`** @ **`217.2 tok/s`** (`88.5s`)
+    - **MMLU-Pro-50:** **`38/50 (76.0%)`** @ **`165.3 tok/s`** (`199.4s`)
+  - **6-Task Multimodal Vision Gate (`results/exp011_nax_vision_vis6.json`):** **`6/6 (100.0%)`**, **`48.5 ms`** vision / **`191.4 ms`** TTFT (`640×480`), **`359.8 ms`** mean cold TTFT (**`2.69×`** faster than `llama.cpp`'s `967.0 ms`), **`59.5 ms`** warm Turn-2 (`0.2 ms` image cache + `1044/1075` prefix cache), **`211.6 tok/s`** multimodal decode!
+  - **6-Task Cold Prefill & Prefix Cache Gate (`results/exp010_nax_prefill_pf.json`):** **`6/6 (100.0%)`** up to `50.2K` tokens, **`2,847.2 tok/s`** @ `1.2K` (**`1.78×`** faster than `llama.cpp`), **`2,286.6 tok/s`** @ `4.5K`, **`2,149.7 tok/s`** @ `16.9K`, **`1,815.6 tok/s`** @ `50.2K`, **`51.4–66.0 ms`** warm Turn-2 TTFT!
+- **Decision:** **PROMOTED TO PRODUCTION** (`/Users/taha/.local/bin/local-model qwen4`).
