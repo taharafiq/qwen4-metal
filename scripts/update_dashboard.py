@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Generate an always-up-to-date interactive HTML dashboard artifact for Qwen4-35B-A3B optimization.
 
-Reads directly from results.tsv and results/*.json in ~/Projects/qwen4-optimized/
-and writes both docs/dashboard.html and the Antigravity artifact HTML.
+Reads directly from results.tsv and results/*.json in the repo root
+and writes docs/dashboard.html (plus optional QWEN4_DASHBOARD_OUT copy).
 """
 import csv
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ARTIFACT = Path("/Users/taha/.gemini/antigravity/brain/15d4a654-315e-4927-9fde-3a575af8798c/qwen4_dashboard.html")
 LOCAL_OUT = ROOT / "docs/dashboard.html"
+EXTRA_OUT = Path(os.environ["QWEN4_DASHBOARD_OUT"]) if os.environ.get("QWEN4_DASHBOARD_OUT") else None
 
 
 def load_tsv():
@@ -262,7 +263,7 @@ def build_html(rows, evals):
       <div class="sub">Apple M5 Max (40-Core Metal 4 GPU · 128 GB · 534.6 GB/s DRAM · 57 TFLOPS NAX) · Zero-Dependency Metal 4 Engine</div>
     </div>
     <div class="meta">
-      <div>Repo: ~/Projects/qwen4-optimized</div>
+      <div>Repo: qwen4-metal</div>
       <div>Updated: {now}</div>
       <div>Logged Experiments: {len(rows)} ({len(good)} kept/promoted, {sum(1 for r in rows if r.get('status')=='discarded')} discarded)</div>
     </div>
@@ -512,9 +513,11 @@ def main():
     html = build_html(rows, evals)
     LOCAL_OUT.parent.mkdir(parents=True, exist_ok=True)
     LOCAL_OUT.write_text(html)
-    ARTIFACT.parent.mkdir(parents=True, exist_ok=True)
-    ARTIFACT.write_text(html)
-    print(f"Updated dashboard ({len(rows)} experiments) -> {ARTIFACT}")
+    print(f"Updated dashboard ({len(rows)} experiments) -> {LOCAL_OUT}")
+    if EXTRA_OUT:
+        EXTRA_OUT.parent.mkdir(parents=True, exist_ok=True)
+        EXTRA_OUT.write_text(html)
+        print(f"Copied dashboard -> {EXTRA_OUT}")
 
 
 if __name__ == "__main__":

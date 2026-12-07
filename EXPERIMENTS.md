@@ -165,4 +165,4 @@ Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` wa
     - **MMLU-Pro-50:** **`38/50 (76.0%)`** @ **`165.3 tok/s`** (`199.4s`)
   - **6-Task Multimodal Vision Gate (`results/exp011_nax_vision_vis6.json`):** **`6/6 (100.0%)`**, **`48.5 ms`** vision / **`191.4 ms`** TTFT (`640×480`), **`359.8 ms`** mean cold TTFT (**`2.69×`** faster than `llama.cpp`'s `967.0 ms`), **`59.5 ms`** warm Turn-2 (`0.2 ms` image cache + `1044/1075` prefix cache), **`211.6 tok/s`** multimodal decode!
   - **6-Task Cold Prefill & Prefix Cache Gate (`results/exp010_nax_prefill_pf.json`):** **`6/6 (100.0%)`** up to `50.2K` tokens, **`2,847.2 tok/s`** @ `1.2K` (**`1.78×`** faster than `llama.cpp`), **`2,286.6 tok/s`** @ `4.5K`, **`2,149.7 tok/s`** @ `16.9K`, **`1,815.6 tok/s`** @ `50.2K`, **`51.4–66.0 ms`** warm Turn-2 TTFT!
-- **Decision:** **PROMOTED TO PRODUCTION** (`/Users/taha/.local/bin/local-model qwen4`).
+- **Decision:** **PROMOTED TO PRODUCTION** (`local-model qwen4`).

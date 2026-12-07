@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B Metal 4 Autoresearch Program (`qwen4-optimized`)
+# Qwen4-35B-A3B Metal 4 Autoresearch Program (`qwen4-metal`)
 
 ## Mission & Moonshot Target
 Push **Qwen4-35B-A3B** (35B MoE, ~3B active + 20.5B Layer-2 Engram PLE + 2B 1-layer MTP + 0.45B 27-layer Qwen4-VL ViT) to **maximum quality-preserving inference speed** on **Apple M5 Max** (40-core Metal 4 GPU, 128 GB Unified Memory, `534.6 GB/s` measured DRAM peak, `47.4 / 57.0 TFLOPS` Hardware Neural Accelerators):

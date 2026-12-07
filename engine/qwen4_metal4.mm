@@ -3921,9 +3921,9 @@ void qwen4_get_spec_stats(void* handle, uint64_t* rounds, uint64_t* drafted, uin
 // ============================================================================
 #ifndef QWEN4_SHARED_LIB
 int main(int argc, char** argv) {
-    std::string gguf_path = "/Users/taha/local-models/qwen4/gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+    std::string gguf_path = "";
     std::string metal_path = "engine/qwen4_kernels.metal";
-    std::string quant_str = "q8a";
+    std::string quant_str = "q4a_lm8";
     std::string tokens_str = "248045,846,198,27,325,29,12,248044,198,248045,74455,198,248068,198,248069,198";
     int n_gen = 32;
     int repeat = 1;
@@ -3956,6 +3956,26 @@ int main(int argc, char** argv) {
         else if (a == "--profile")               do_profile = true;
         else if (a == "--top5")                  show_top5 = true;
         else if (a == "--ngram")                 use_ngram = true;
+        else if (a == "-h" || a == "--help") {
+            fprintf(stderr,
+                "Usage: %s --model <Qwen4-35B-A3B-00001-of-00002.gguf> [options]\n"
+                "  --quant <q4a_lm8|q8a>  Weight quantization mode (default: q4a_lm8)\n"
+                "  --mtp <0|1|2>          MTP speculative depth (default: 0)\n"
+                "  --ngram                Enable 4/3-gram suffix draft extension\n"
+                "  --ctx <N>              Max sequence length (default: 8192)\n"
+                "  --gen <N>              Tokens to generate (default: 32)\n"
+                "  --prefill-len <N>      Benchmark cold NAX prefill at N tokens\n"
+                "  --profile              Print per-stage GPU timing breakdown\n",
+                argv[0]);
+            return 0;
+        }
+    }
+    if (gguf_path.empty()) {
+        if (const char* env_m = std::getenv("QWEN4_MODEL")) gguf_path = env_m;
+    }
+    if (gguf_path.empty()) {
+        fprintf(stderr, "Error: --model <path-to-shard-00001.gguf> (or QWEN4_MODEL env) is required.\n");
+        return 1;
     }
 
     QuantMode qm = parse_quant_mode(quant_str);

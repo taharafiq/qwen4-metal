@@ -29,8 +29,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from gguf_tokenizer import GGUFBpeTokenizer  # noqa: E402
 
-DEFAULT_MODEL  = "/Users/taha/local-models/qwen4/gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-DEFAULT_MMPROJ = "/Users/taha/local-models/qwen4/gguf/mmproj-F16.gguf"
+DEFAULT_MODEL  = os.environ.get("QWEN4_MODEL", str(REPO_ROOT / "models" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
+DEFAULT_MMPROJ = os.environ.get("QWEN4_MMPROJ", "")
 STOP_TOKEN_IDS = {248044, 248046}  # <|endoftext|>, <|im_end|>
 THINK_END_ID   = 248069            # </think>
 IMAGE_PAD_ID   = 248056            # <|image_pad|>

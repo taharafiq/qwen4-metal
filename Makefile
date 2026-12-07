@@ -5,7 +5,7 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 ENGINE_SRC := engine/qwen4_metal4.mm
-METAL_SRCS := $(wildcard engine/*.metal) engine/gguf.hpp
+METAL_SRCS := $(wildcard engine/*.metal) $(wildcard engine/*.hpp)
 
 .PHONY: all engine dashboard clean help
 
