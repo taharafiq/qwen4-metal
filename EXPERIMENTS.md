@@ -116,3 +116,20 @@ Built a zero-dependency standalone Metal 4.0 inference engine (`engine/gguf.hpp`
 
 ## Track D: Metal 4.0 NAX Cold Prefill (`> 4,000 tok/s`) + 3-Tier Exact Prefix Cache (`< 15 ms`) (In Progress)
 Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` warm TTFT across `1.2K–50.2K` context (`bench/multimodal_prefill_eval.py`).
+
+### EXP-010 — Metal 4.0 NAX Cold Prefill + 3-Tier Exact Prefix Cache (**PROMOTED**)
+- **Date:** 2026-12-07
+- **Architecture (`engine/qwen4_prefill_nax.metal` + `engine/qwen4_metal4.mm`):**
+  1. **Metal 4.0 Hardware Neural Accelerator (NAX) Prefill (`MTLLanguageVersion4_0`, `mpp::tensor_ops::matmul2d`):** Adaptive `16/32/64 × 64 × 64` Affine `Q4_1` NAX GEMMs across all 40 backbone layers, FP16 NAX MoE router, 1-TG 256-expert tile bucketing + fused `32G+32U` NAX MoE Gate+Up+SiLU + NAX MoE Down, and 28-iteration binary-search Top-512 QSA sparse indexer.
+  2. **Fused NAX HC-Up Epilogue:** Fuses `sigmoid(gate) * xn` 4-stream mean directly into the `pf_hc_up_q4a_nax_kernel` cooperative-tensor epilogue, eliminating `1.28 GB/chunk` of DRAM traffic and `80` kernel launches (`HC mix` sped up `1.74×`: `11.6K → 20.1K tok/s eq`).
+  3. **64-TG 2-Barrier 8-Token Preloaded DeltaNet SSM:** Splits `j = 0..127` across 2 TGs per head (`64` TGs × `256` threads = 100% saturation of all 40 M5 Max cores), preloads `Q, K` 8 tokens at a time, and double-buffers `s_pred`/`s_out` to cut barriers from `5 → 2` per token (`DN conv+SSM` sped up `1.31×`: `16.7K → 21.9K tok/s eq`).
+  4. **Zero-Waste `blk.40` MTP KV Prefill & Refresh Fast-Path:** Skips unused `blk.40` QSA attention + MoE whenever `compute_draft_tok == false` (100% bit-exact KV cache, `5–10×` faster MTP prefill AND decode refresh!).
+  5. **Adaptive L2-Aware Chunking (`B = 1024` dense `<= 2048`, `B = 512` sparse `> 2048`) + Compact L2 Indexer Stride (`stride_p = max_n_pool`):** Maximizes MoE weight reuse at `1.2K` while keeping QSA sparse indexer & FlashAttn L2-resident up to `50.2K`.
+  6. **3-Tier Exact Prefix Cache + Incremental BPE:** Tier-1 live GPU tail (`0.00 ms` restore, protected by EOS early-stop in `spec_decode_round` so `tok_history` never overshoots `<|im_end|>`), Tier-2 rolling `34.7 MB` recurrent checkpoints (`0.35 ms` restore), Tier-3 cold NAX prefill, plus `TokenKey` hashing for multimodal embeddings (Track E ready!).
+- **Results (`results/exp010_nax_prefill_pf.json`, `6/6 (100%)` PASS + `64/64` exact parity vs `B=1`):**
+  - `1.2K` cold prefill: **`2,847.2 tok/s`** (`416.7 ms` TTFT) vs `llama.cpp` `1,599.5 tok/s` (**1.78× faster**, **6.6×** over Batch-8 `434 tok/s`!)
+  - `4.5K` cold prefill: **`2,286.6 tok/s`** vs `llama.cpp` `1,472.0 tok/s` (**1.55× faster**)
+  - `16.9K` cold prefill: **`2,149.7 tok/s`** vs `llama.cpp` `1,437.3 tok/s` (**1.50× faster**)
+  - `50.2K` cold prefill: **`1,815.6 tok/s`** vs `llama.cpp` `1,405.8 tok/s` (**1.29× faster**, needle `ZEPHYR-9184` exact!)
+  - Warm Turn-2 TTFT: **`51.4 ms`** (`1.2K`, `1,189` cached) and **`66.0 ms`** (`50.2K`, `50,163` cached) vs `llama.cpp` `91.3–94.9 ms` (**1.44–1.78× faster**)
+- **Decision:** **PROMOTED**! Next: **Track E (`EXP-011`) — Native Zero-Dependency Metal 4.0 NAX Vision (`mmproj-F16.gguf`)**.

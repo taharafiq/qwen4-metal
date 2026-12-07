@@ -194,6 +194,16 @@ class Metal4Runtime:
             ctypes.c_uint32,
         ]
         self.lib.qwen4_prefill_batch.restype = ctypes.c_int32
+        self.lib.qwen4_prefill_cached.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        self.lib.qwen4_prefill_cached.restype = ctypes.c_int32
+        self.lib.qwen4_last_prefix_hit.argtypes = [ctypes.c_void_p]
+        self.lib.qwen4_last_prefix_hit.restype = ctypes.c_uint32
         self.lib.qwen4_spec_round.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -233,6 +243,8 @@ class Metal4Runtime:
         self.ngram = ngram
         self.lib.qwen4_set_ngram(self.handle, 1 if ngram else 0)
         self.lock = threading.Lock()
+        self._last_prompt_str = ""
+        self._last_prompt_ids: list[int] = []
 
         # Quick 16-token warmup to pre-fault GPU weight pages before Task #1!
         tw0 = time.monotonic()
@@ -282,6 +294,25 @@ class Metal4Runtime:
                 return tid
         return top_idx[-1]
 
+    def encode_prompt_cached(self, prompt_str: str) -> list[int]:
+        if (
+            self._last_prompt_str
+            and len(prompt_str) > len(self._last_prompt_str)
+            and prompt_str.startswith(self._last_prompt_str)
+            and (
+                self._last_prompt_str.endswith("</think>")
+                or self._last_prompt_str.endswith("<think>")
+                or self._last_prompt_str.endswith("<|im_end|>\n")
+            )
+        ):
+            suffix_ids = self.tok.encode(prompt_str[len(self._last_prompt_str):], parse_special=True)
+            ids = self._last_prompt_ids + suffix_ids
+        else:
+            ids = self.tok.encode(prompt_str, parse_special=True)
+        self._last_prompt_str = prompt_str
+        self._last_prompt_ids = ids
+        return ids
+
     def generate(
         self,
         prompt_ids: list[int],
@@ -293,7 +324,6 @@ class Metal4Runtime:
         on_piece=None,
     ) -> dict[str, Any]:
         with self.lock:
-            self.lib.qwen4_reset(self.handle)
             t_pf0 = time.monotonic()
             n_prompt = len(prompt_ids)
             use_spec = (self.mtp > 0 and temperature == 0.0)
@@ -302,16 +332,26 @@ class Metal4Runtime:
 
             if use_spec:
                 arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
-                next_tok = int(self.lib.qwen4_prefill_batch(self.handle, arr, n_prompt, 1, self.k_draft))
+                next_tok = int(self.lib.qwen4_prefill_cached(self.handle, arr, n_prompt, 1, self.k_draft))
+            elif temperature == 0.0 and self.quant != "q8a":
+                arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+                next_tok = int(self.lib.qwen4_prefill_cached(self.handle, arr, n_prompt, 0, self.k_draft))
             else:
-                for i, tid in enumerate(prompt_ids):
-                    is_last = lm_mode if (i + 1 == n_prompt) else 0
-                    next_tok = int(self.lib.qwen4_step(self.handle, int(tid), is_last))
+                if n_prompt > 1 and self.quant != "q8a":
+                    arr = (ctypes.c_int32 * (n_prompt - 1))(*prompt_ids[:-1])
+                    self.lib.qwen4_prefill_cached(self.handle, arr, n_prompt - 1, 0, self.k_draft)
+                    next_tok = int(self.lib.qwen4_step(self.handle, int(prompt_ids[-1]), lm_mode))
+                else:
+                    self.lib.qwen4_reset(self.handle)
+                    for i, tid in enumerate(prompt_ids):
+                        is_last = lm_mode if (i + 1 == n_prompt) else 0
+                        next_tok = int(self.lib.qwen4_step(self.handle, int(tid), is_last))
                 if temperature > 0.0:
                     next_tok = self.sample_from_logits(temperature, top_p, top_k)
 
             t_pf1 = time.monotonic()
             prompt_ms = (t_pf1 - t_pf0) * 1000.0
+            cache_hit = int(self.lib.qwen4_last_prefix_hit(self.handle))
 
             gen_ids: list[int] = []
             reason_bytes = bytearray()
@@ -399,6 +439,8 @@ class Metal4Runtime:
                 "completion_tokens": n_gen,
                 "timings": {
                     "prompt_n": n_prompt,
+                    "prompt_n": max(1, n_prompt - cache_hit),
+                    "cache_n": cache_hit,
                     "prompt_ms": round(prompt_ms, 2),
                     "prompt_per_second": round(pf_tps, 2),
                     "predicted_n": n_gen,
@@ -465,7 +507,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             stream = bool(req.get("stream", False))
 
             prompt_str = render_qwen4_prompt(messages, tools=tools, effort=effort)
-            prompt_ids = rt.tok.encode(prompt_str, parse_special=True)
+            prompt_ids = rt.encode_prompt_cached(prompt_str)
             in_thinking = (effort != "off")
             cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
