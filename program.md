@@ -15,8 +15,8 @@ Push **Qwen4-35B-A3B** (35B MoE, ~3B active + 20.5B Layer-2 Engram PLE + 2B 1-la
 | **Qwen Sparse Attn (10L)** | `16` Q, `2` KV (`d=256`, RoPE `64` mRoPE), Indexer MQA (`4Q/1KV`, `d=128`, budget `2048`) | Only 10 attention layers with 2 KV heads → tiny KV cache (`~2.5 GB` at 256K ctx!) |
 | **PLE N-gram Engram (L2)** | 10M bigrams/trigrams (`ngram_size=3`, `heads=8`, `conv_k=4`, `D=2048`) | O(1) lookup of 8 rows (`< 16 KB/tok`) — ZERO DRAM bandwidth bottleneck! Resident in RAM or mmap! |
 | **LM Head** | `248,320 × 2048` (`0.51B` params) | At Q6_K/Q8_0 (~400–508 MB/tok), this alone is **~25–30% of every single token's DRAM!** |
-| **Active Bytes / Token** | ~1.15–1.55 GB/tok at Q4 (vs 5.6 GB on Inkling Q8) | **Theoretical `B=1` DRAM ceiling = 345–465 tok/s BEFORE MTP speculation!** |
-| **MTP Speculative Head** | 1 full-attention + MoE layer sharing embd/output (~0.59 GB at Q5_K) | Accepts 0.89 @ d=1, 0.68 @ d=2; with SLC-resident Q2 draft LM head + SafeHighK + Optimal-K, **500–900+ tok/s** is physically in play! |
+| **Active Bytes / Token (`UD-Q4_K_XL`)** | **3,105.7 MB/tok** (`1,078 MB` DeltaNet Q8 + `417 MB` LM Q6 + `366 MB` HC Q8 + `316 MB` QSA Q8 + `803 MB` MoE+Shared) | **Measured `UD-Q4_K_XL` `B=1` ceiling = `172.1 tok/s`** (`5.81 ms`); surgical `Q4A` + Shortlist LM cuts active bytes **`3.11 GB → 1.56 GB`** (**`343 tok/s` `B=1`**)! |
+| **MTP Speculative Head** | 1 full-attention + MoE layer: **only `57.5 MB` active** (`~32 MB` @ Q4A, SLC-resident!) + shared `417 MB` LM head | Measured **87.5% MTP acceptance** (`56/64`); eliminating the `417 MB` LM head read per draft step via a `~24 MB` SLC draft LM head drops draft cost to `~0.15 ms/tok` → **550–850+ tok/s** target! |
 | **Vision Tower (`mmproj`)** | 27-layer ViT (`D=1152`, `FF=4304`, `H=16`, `patch=16`, `merge=2×2`) | Metal 4.0 NAX (`mpp::tensor_ops::matmul2d`) targets **`< 25 ms`** per `640×640` image! |
 
 ## Day-0 Improvements Over Our Previous Inkling-2-Mini Loop

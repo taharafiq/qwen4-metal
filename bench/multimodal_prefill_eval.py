@@ -134,7 +134,7 @@ def run_vision_suite(url: str, model: str) -> dict:
             {"type": "image_url", "image_url": {"url": img_data_uri(FIX_DIR / "03_code_1024x640.png")}},
             {"type": "text", "text": "Look at the Python function in the image. For arr = [2, 4, 6, 8] and target = 10, what exact integer does the buggy code return, and what should `hi` be initialized to instead?"},
         ],
-    }], max_tokens=160, effort="low", cache_prompt=False)
+    }], max_tokens=256, effort="off", cache_prompt=False)
     ok3 = ("3" in r3["content"]) and ("len(arr)" in r3["content"])
     results.append({"id": "vis_code_1024", "passed": ok3, **r3})
 
