@@ -452,6 +452,55 @@ static inline void repack_tensor_mt(
     }
 }
 
+// Pack 1-bit sign matrix [N_rows, K] (K multiple of 32) + fp16 mean(|w|) per row.
+// Bit (j & 31) of word (j >> 5) is 1 if w[j] >= 0 else 0.
+// Total size for 248,320 x 2048: 63.57 MB bits + 0.50 MB scales = 64.07 MB!
+static inline void repack_tensor_1bit_mt(
+        const GGUFTensorInfo& t,
+        const void* src_data,
+        uint32_t* bits_out,
+        uint16_t* row_scale_out,
+        int n_threads = 0) {
+    const int64_t K = (int64_t)t.ne[0];
+    int64_t N_rows = 1;
+    for (uint32_t d = 1; d < t.n_dims; ++d) N_rows *= (int64_t)t.ne[d];
+    const int64_t n_words = K / 32;
+
+    const size_t bs = ggml_type_block_size(t.type);
+    const size_t tb = ggml_type_byte_size(t.type);
+    const size_t src_row_bytes = ((size_t)K / bs) * tb;
+    const uint8_t* src_base = (const uint8_t*)src_data;
+
+    if (n_threads <= 0) n_threads = std::max(1, (int)std::thread::hardware_concurrency());
+    n_threads = std::min(n_threads, (int)N_rows);
+
+    auto worker = [&](int tid) {
+        int64_t r0 = (N_rows * tid) / n_threads;
+        int64_t r1 = (N_rows * (tid + 1)) / n_threads;
+        std::vector<float> tmp((size_t)K);
+        for (int64_t r = r0; r < r1; ++r) {
+            dequantize_row(src_base + (size_t)r * src_row_bytes, t.type, tmp.data(), K);
+            float sum_abs = 0.0f;
+            uint32_t* dst = bits_out + (size_t)r * n_words;
+            for (int64_t w = 0; w < n_words; ++w) {
+                uint32_t bits = 0u;
+                const float* x = tmp.data() + w * 32;
+                for (int b = 0; b < 32; ++b) {
+                    sum_abs += std::fabs(x[b]);
+                    if (x[b] >= 0.0f) bits |= (1u << b);
+                }
+                dst[w] = bits;
+            }
+            row_scale_out[r] = fp32_to_fp16(sum_abs / (float)K);
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (int i = 0; i < n_threads; ++i) threads.emplace_back(worker, i);
+    for (auto& th : threads) th.join();
+}
+
 // Helper: dequantize an entire small tensor (1D/2D norms, routers, conv weights) to F32
 static inline std::vector<float> dequantize_tensor_f32(const GGUFTensorInfo& t, const void* src_data) {
     const int64_t K = (int64_t)t.ne[0];

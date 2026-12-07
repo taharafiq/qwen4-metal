@@ -164,7 +164,17 @@ def parse_tool_calls(text: str) -> tuple[str, list[dict]]:
 
 
 class Metal4Runtime:
-    def __init__(self, model_path: str, quant: str, max_seq: int, metal_path: str):
+    def __init__(
+        self,
+        model_path: str,
+        quant: str,
+        max_seq: int,
+        metal_path: str,
+        mtp: int = 2,
+        k_verify: int = 8,
+        k_draft: int = 8,
+        ngram: bool = True,
+    ):
         lib_path = str(REPO_ROOT / "build" / "libqwen4_metal4.dylib")
         self.lib = ctypes.CDLL(lib_path)
         self.lib.qwen4_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p]
@@ -176,6 +186,31 @@ class Metal4Runtime:
         self.lib.qwen4_get_logits.argtypes = [ctypes.c_void_p]
         self.lib.qwen4_get_logits.restype = ctypes.POINTER(ctypes.c_float)
         self.lib.qwen4_vocab_size.restype = ctypes.c_uint32
+        self.lib.qwen4_prefill_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        self.lib.qwen4_prefill_batch.restype = ctypes.c_int32
+        self.lib.qwen4_spec_round.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        self.lib.qwen4_spec_round.restype = ctypes.c_uint32
+        self.lib.qwen4_set_ngram.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.qwen4_get_spec_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
 
         self.vocab_size = int(self.lib.qwen4_vocab_size())
         t0 = time.monotonic()
@@ -192,7 +227,27 @@ class Metal4Runtime:
             raise RuntimeError("qwen4_create failed")
         self.quant = quant
         self.max_seq = max_seq
+        self.mtp = mtp if quant != "q8a" else 0
+        self.k_verify = k_verify
+        self.k_draft = k_draft
+        self.ngram = ngram
+        self.lib.qwen4_set_ngram(self.handle, 1 if ngram else 0)
         self.lock = threading.Lock()
+
+        # Quick 16-token warmup to pre-fault GPU weight pages before Task #1!
+        tw0 = time.monotonic()
+        warm = (ctypes.c_int32 * 8)(248045, 846, 198, 27, 325, 29, 12, 248044)
+        self.lib.qwen4_reset(self.handle)
+        if self.mtp > 0:
+            nt = self.lib.qwen4_prefill_batch(self.handle, warm, 8, 1, self.k_draft)
+            ob = (ctypes.c_int32 * 8)()
+            for _ in range(3):
+                nem = self.lib.qwen4_spec_round(self.handle, nt, self.mtp, self.k_verify, self.k_draft, ob)
+                nt = ob[nem - 1]
+        else:
+            self.lib.qwen4_step(self.handle, 248045, 1)
+        self.lib.qwen4_reset(self.handle)
+        print(f"[server] Warmup done in {(time.monotonic()-tw0)*1000:.0f} ms (mtp={self.mtp}, kv={self.k_verify}, kd={self.k_draft}, ngram={self.ngram})", file=sys.stderr)
 
     def sample_from_logits(self, temperature: float, top_p: float, top_k: int) -> int:
         ptr = self.lib.qwen4_get_logits(self.handle)
@@ -241,12 +296,20 @@ class Metal4Runtime:
             self.lib.qwen4_reset(self.handle)
             t_pf0 = time.monotonic()
             n_prompt = len(prompt_ids)
+            use_spec = (self.mtp > 0 and temperature == 0.0)
             next_tok = 0
-            for i, tid in enumerate(prompt_ids):
-                is_last = 1 if (i + 1 == n_prompt) else 0
-                next_tok = int(self.lib.qwen4_step(self.handle, int(tid), is_last))
-            if temperature > 0.0:
-                next_tok = self.sample_from_logits(temperature, top_p, top_k)
+            lm_mode = 2 if temperature > 0.0 else 1
+
+            if use_spec:
+                arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
+                next_tok = int(self.lib.qwen4_prefill_batch(self.handle, arr, n_prompt, 1, self.k_draft))
+            else:
+                for i, tid in enumerate(prompt_ids):
+                    is_last = lm_mode if (i + 1 == n_prompt) else 0
+                    next_tok = int(self.lib.qwen4_step(self.handle, int(tid), is_last))
+                if temperature > 0.0:
+                    next_tok = self.sample_from_logits(temperature, top_p, top_k)
+
             t_pf1 = time.monotonic()
             prompt_ms = (t_pf1 - t_pf0) * 1000.0
 
@@ -256,14 +319,12 @@ class Metal4Runtime:
             thinking = in_thinking
             finish_reason = "length"
 
-            t_dec0 = time.monotonic()
-            for step_i in range(max_tokens):
-                tok = next_tok
+            def _emit_token(tok: int) -> bool:
+                nonlocal thinking, finish_reason
                 if tok in STOP_TOKEN_IDS:
                     finish_reason = "stop"
-                    break
+                    return False
                 gen_ids.append(tok)
-
                 if thinking and tok == THINK_END_ID:
                     thinking = False
                 else:
@@ -276,19 +337,52 @@ class Metal4Runtime:
                         piece_s = piece_b.decode("utf-8", errors="replace")
                         if piece_s:
                             on_piece(thinking, piece_s)
+                return len(gen_ids) < max_tokens
 
-                if step_i + 1 < max_tokens:
-                    next_tok = int(self.lib.qwen4_step(self.handle, int(tok), 1))
-                    if temperature > 0.0:
-                        next_tok = self.sample_from_logits(temperature, top_p, top_k)
+            t_dec0 = time.monotonic()
+            if use_spec:
+                out_buf = (ctypes.c_int32 * 8)()
+                if _emit_token(next_tok):
+                    while len(gen_ids) < max_tokens:
+                        n_em = int(self.lib.qwen4_spec_round(
+                            self.handle, int(next_tok), self.mtp, self.k_verify, self.k_draft, out_buf
+                        ))
+                        stop_now = False
+                        for j in range(n_em):
+                            t_j = int(out_buf[j])
+                            if not _emit_token(t_j):
+                                stop_now = True
+                                break
+                        if stop_now:
+                            break
+                        next_tok = int(out_buf[n_em - 1])
+            else:
+                for step_i in range(max_tokens):
+                    tok = next_tok
+                    if not _emit_token(tok):
+                        break
+                    if step_i + 1 < max_tokens:
+                        next_tok = int(self.lib.qwen4_step(self.handle, int(tok), lm_mode))
+                        if temperature > 0.0:
+                            next_tok = self.sample_from_logits(temperature, top_p, top_k)
 
             t_dec1 = time.monotonic()
             dec_ms = (t_dec1 - t_dec0) * 1000.0
             n_gen = len(gen_ids)
-            # First generated token came from the last prefill step; timed decode steps = max(n_gen - 1, 1)
             timed_steps = max(n_gen - 1, 1) if n_gen > 1 else 1
             pred_tps = (timed_steps / (dec_ms / 1000.0)) if dec_ms > 0 else 0.0
             pf_tps = (n_prompt / (prompt_ms / 1000.0)) if prompt_ms > 0 else 0.0
+
+            spec_info = {}
+            if use_spec:
+                r, dr, ac, em = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint64()
+                self.lib.qwen4_get_spec_stats(self.handle, ctypes.byref(r), ctypes.byref(dr), ctypes.byref(ac), ctypes.byref(em))
+                spec_info = {
+                    "spec_rounds": int(r.value),
+                    "spec_drafted": int(dr.value),
+                    "spec_accepted": int(ac.value),
+                    "spec_tok_per_round": round(em.value / max(1, r.value), 2),
+                }
 
             reasoning_str = reason_bytes.decode("utf-8", errors="replace")
             raw_content = content_bytes.decode("utf-8", errors="replace")
@@ -310,6 +404,7 @@ class Metal4Runtime:
                     "predicted_n": n_gen,
                     "predicted_ms": round(dec_ms, 2),
                     "predicted_per_second": round(pred_tps, 2),
+                    **spec_info,
                 },
             }
 
@@ -486,9 +581,22 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--metal", default=str(REPO_ROOT / "engine" / "qwen4_kernels.metal"))
     ap.add_argument("--model-id", default="qwen4-35b-a3b")
+    ap.add_argument("--mtp", type=int, default=2)
+    ap.add_argument("--k-verify", type=int, default=8)
+    ap.add_argument("--k-draft", type=int, default=8)
+    ap.add_argument("--no-ngram", action="store_true")
     args = ap.parse_args()
 
-    rt = Metal4Runtime(args.model, args.quant, args.ctx, args.metal)
+    rt = Metal4Runtime(
+        args.model,
+        args.quant,
+        args.ctx,
+        args.metal,
+        mtp=args.mtp,
+        k_verify=args.k_verify,
+        k_draft=args.k_draft,
+        ngram=(not args.no_ngram),
+    )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.model_id))
     print(f"[server] Listening on http://{args.host}:{args.port}/v1 (quant={args.quant}, ctx={args.ctx})", file=sys.stderr, flush=True)
     try:

@@ -1408,3 +1408,140 @@ kernel void argmax_stage2_kernel(
         out_tok[0] = fi;
     }
 }
+
+// ============================================================================
+// 17. Two-Stage 1-Bit Full-2048-Dim Vocab Shortlist (4-Bit Bitplane Popcount!)
+//     ZERO threadgroup memory (0 KB -> MAX GPU occupancy)!
+//     Quantizes x[2048] ONCE per lane (64 elems/lane) into 4 unsigned bitplanes
+//     (qx + 8 in [0..15]), then scores 64 weights in ONLY 10 popcount instructions:
+//       dot(sign(w), qx) = 2*(pop(w&c0)+2*pop(w&c1)+4*pop(w&c2)+8*pop(w&c3)-8*pop(w)) - sum_qx
+//     100% contiguous DRAM streaming (4 adjacent rows per TG step) -> ~550 GB/s (~0.12 ms!)
+// ============================================================================
+kernel void lm_shortlist_1bit_stage1_kernel(
+        const device uint2*  W_bits   [[buffer(0)]], // [248320, 32] uint2 (256B/row)
+        const device half*   W_scale  [[buffer(1)]], // [248320] half (mean |w|)
+        const device float*  x        [[buffer(2)]], // [2048] float
+        device uint*         cand_ids [[buffer(3)]], // [1024]
+        constant uint&       V        [[buffer(4)]], // 248320
+        uint tgid [[threadgroup_position_in_grid]],
+        uint sid  [[simdgroup_index_in_threadgroup]],
+        uint lid  [[thread_index_in_simdgroup]]) {
+    // 1. Per-lane (64-element group) max(|x|) -> 10x higher precision on outlier channels & zero simd_max!
+    const uint base = lid * 64;
+    float xl[64];
+    float amax = 0.0f;
+    for (uint i = 0; i < 64; ++i) {
+        float v = x[base + i];
+        xl[i] = v;
+        amax = max(amax, fabs(v));
+    }
+    float lane_scale = amax * (1.0f / 7.0f);
+    float inv_scale  = (amax > 1e-12f) ? (7.0f / amax) : 0.0f;
+
+    // 2. Build 4 unsigned bitplanes (c0..c3) for (qx + 8) in [0..15] (low 32 -> .x, high 32 -> .y)
+    uint c0x = 0u, c1x = 0u, c2x = 0u, c3x = 0u;
+    uint c0y = 0u, c1y = 0u, c2y = 0u, c3y = 0u;
+    int sum_qx = 0;
+    for (uint b = 0; b < 32; ++b) {
+        int q0 = clamp(int(rint(xl[b]      * inv_scale)), -8, 7);
+        int q1 = clamp(int(rint(xl[b + 32] * inv_scale)), -8, 7);
+        sum_qx += q0 + q1;
+        uint u0 = uint(q0 + 8);
+        uint u1 = uint(q1 + 8);
+        uint bit = 1u << b;
+        if (u0 & 1u) c0x |= bit;
+        if (u0 & 2u) c1x |= bit;
+        if (u0 & 4u) c2x |= bit;
+        if (u0 & 8u) c3x |= bit;
+        if (u1 & 1u) c0y |= bit;
+        if (u1 & 2u) c1y |= bit;
+        if (u1 & 4u) c2y |= bit;
+        if (u1 & 8u) c3y |= bit;
+    }
+
+    // 3. Contiguous DRAM scan: TG owns rows [row0 .. row1), 4 SIMDgroups read 4 adjacent rows!
+    const uint rows_per_tg = (V + 255u) / 256u;
+    const uint row0 = tgid * rows_per_tg;
+    const uint row1 = min(V, row0 + rows_per_tg);
+
+    float best_val = -1e30f;
+    uint  best_row = min(row0 + sid, V - 1);
+
+    for (uint row = row0 + sid; row < row1; row += 4) {
+        uint2 w = W_bits[(ulong)row * 32 + lid];
+        uint wx = w.x, wy = w.y;
+
+        int p0 = int(popcount(wx & c0x) + popcount(wy & c0y));
+        int p1 = int(popcount(wx & c1x) + popcount(wy & c1y));
+        int p2 = int(popcount(wx & c2x) + popcount(wy & c2y));
+        int p3 = int(popcount(wx & c3x) + popcount(wy & c3y));
+        int pw = int(popcount(wx)       + popcount(wy));
+
+        float dot_lane = float(2 * (p0 + (p1 << 1) + (p2 << 2) + (p3 << 3) - (pw << 3)) - sum_qx) * lane_scale;
+        float sc = simd_sum(dot_lane) * float(W_scale[row]);
+        if (sc > best_val) {
+            best_val = sc;
+            best_row = row;
+        }
+    }
+
+    if (lid == 0) {
+        cand_ids[tgid * 4 + sid] = best_row;
+    }
+}
+
+kernel void lm_shortlist_verify_q8a_kernel(
+        const device char4*  W_q         [[buffer(0)]],
+        const device half*   W_s         [[buffer(1)]],
+        const device float4* x           [[buffer(2)]],
+        const device uint*   cand_ids    [[buffer(3)]], // [1024]
+        device float*        cand_logits [[buffer(4)]], // [1024]
+        uint tgid [[threadgroup_position_in_grid]],
+        uint sid  [[simdgroup_index_in_threadgroup]],
+        uint lid  [[thread_index_in_simdgroup]]) {
+    uint ci = tgid * 4 + sid;
+    if (ci >= 1024) return;
+    ulong row = (ulong)cand_ids[ci];
+
+    const device char4* row_q = W_q + row * 512; // 2048/4
+    const device half*  row_s = W_s + row * 64;  // 2048/32
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint g = lid; g < 64; g += 32) {
+        acc += dot_group_q8a(row_q + g * 8, x + g * 8, row_s[g]);
+    }
+    acc = simd_sum(acc);
+    if (lid == 0) cand_logits[ci] = acc;
+}
+
+kernel void lm_shortlist_argmax1024_kernel(
+        const device uint*  cand_ids    [[buffer(0)]],
+        const device float* cand_logits [[buffer(1)]],
+        device uint*        out_tok     [[buffer(2)]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint sid [[simdgroup_index_in_threadgroup]],
+        uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float s_v[8];
+    threadgroup uint  s_i[8];
+
+    float bv = -1e30f;
+    uint  bi = 0;
+    #pragma unroll
+    for (uint k = 0; k < 4; ++k) {
+        uint idx = k * 256 + tid;
+        float v = cand_logits[idx];
+        if (v > bv) { bv = v; bi = cand_ids[idx]; }
+    }
+    float smx = simd_max(bv);
+    uint match = (bv == smx) ? bi : 0xFFFFFFFFu;
+    uint bidx = simd_min(match);
+    if (lid == 0) { s_v[sid] = smx; s_i[sid] = bidx; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float fv = s_v[0]; uint fi = s_i[0];
+        for (int i = 1; i < 8; ++i) {
+            if (s_v[i] > fv || (s_v[i] == fv && s_i[i] < fi)) { fv = s_v[i]; fi = s_i[i]; }
+        }
+        out_tok[0] = fi;
+    }
+}

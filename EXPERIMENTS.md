@@ -77,8 +77,27 @@ Built a zero-dependency standalone Metal 4.0 inference engine (`engine/gguf.hpp`
 
 ---
 
-## Track C: SLC Vocab Shortlist LM Head + GPU-Resident MTP + Batch-`B` Speculative Verification (In Progress)
-Goal: Smash through the `B=1` DRAM ceiling (`143 tok/s`) toward **`500–850+ tok/s`**:
-1. **C1 (`EXP-005`):** Two-Stage SLC-resident Vocab Shortlist LM Head (`540 MB → 15–20 MB` SVD shortlist + exact `Q8A` verify on Top-512 → **`0.933 ms → ~0.07 ms`**!).
-2. **C2 (`EXP-006`):** GPU-resident 1-layer MTP (`blk.40` @ Affine `Q4_1` = `38 MB` + `16 MB` SLC Draft LM = `~54 MB` in SLC → **`~0.14 ms/draft`**) + Batch-`B` (`B = 1..8`) fused parallel verification engine amortizing `1,250 MB` of dense weights across the batch + GPU expert deduplication + exact multi-step DeltaNet SSM rollback!
-3. **C3 (`EXP-007`):** `SafeHighK` + `Optimal-K` speculative scheduler ablation (`8/8` exact vs `8/4` vs `8/2` + always-on Shared Expert) strictly gated on `>= 26/28`!
+## Track C: SLC Vocab Shortlist LM Head + GPU-Resident MTP + Batch-`B` Speculative Verification (Complete — Promoted!)
+
+### `EXP-005` — Two-Stage 1-Bit Full-2048-Dim Vocab Shortlist LM Head (`v5`) — **KEPT**
+- **Spectral Discovery:** Exact rank-256 SVD on Qwen4's `248,320 × 2048` LM head captured only `34.7%` energy (`44%` Top-512 recall) because the vocabulary embedding spectrum is flat/high-rank → **SVD abandoned**.
+- **Solution:** Packed full 2,048-dim **1-bit sign quantization** (`64.07 MB` bits + per-row FP16 scale) with a zero-TG-memory **4-bit-bitplane `popcount` kernel** scanning all 248,320 rows in `0.09 ms`, followed by exact `Q8A` verification on 1,024 shortlisted candidates.
+- **Result:** **`31/32` Top-1, `32/32 (100%)` Top-16 recall**; LM head latency plunged **`0.915 ms → 0.129 ms`** (`513.4 GB/s`, **96.0% DRAM peak — 7.0× faster LM head!!**); `B=1` decode jumped to **`168.67 tok/s` (`5.93 ms/tok`)** without MTP!
+
+### `EXP-006` — GPU-Resident Fused Single-CB MTP-2 (`blk.40`) + N-Gram Hybrid + Roofline Batch-`B` (`k=8` Exact) — **KEPT (PROMOTED)**
+- **Key Engineering Breakthroughs:**
+  1. **Zero-Spill Function-Constant Batch-`B` (`B=1..8`) Specialized PSOs:** Eliminated Apple Metal dynamic-array stack spilling (`verify` dropped `15.98 → 8.59 ms`).
+  2. **2-Row-per-SIMDgroup FP32 Unpack-Once Batch GEMV:** Unpacks `Q4_1` nibbles ONCE outside the `b` loop and shares `x` across 2 rows; discovered and avoided FP16 `half4` precision drift on outlier channels → **100% exact token-for-token parity** with `B=1` on `CODE` and `MATH`!
+  3. **Fused 1-TG Router Top-K + Dedup + 2D Expert-Parallel `MoE Down`:** `B=3` `MoE gate+up` hits **`520.7 GB/s` (97.4% peak)** and `MoE down` jumped `285 → 395 GB/s` (`-0.53 ms` at `B=3`, `-1.18 ms` at `B=5`).
+  4. **Zero-Copy GPU `IQ4_NL` `tok_emb` + Single-CB Fused `commit + refresh + next_draft`:** Eliminated 4 synchronous GPU-CPU roundtrips per speculative round, cutting non-verify overhead **`2.06 ms → 1.26 ms`**.
+  5. **Zero-Cost Suffix N-Gram + MTP Hybrid (`0.002 ms` CPU):** Extends MTP drafts up to `B=6` on 3-gram context/output matches (`2.45 → 2.89 tok/rnd` on Math).
+- **31-Task Immutable Quality Gate (`results/exp006_mtp2_ngram_kv8_31.json`):**
+  - **Core Accuracy:** **`27/28 (96.4%)`**, **`0/31` degenerates** — **BEATING `llama.cpp` `UD-Q4_K_XL` (`26/28`)!** (`6/6` Math, `5/5` Logic, `4/4` IFEval, `4/4` Long-Ctx, `3/3` Agentic, `5/6` Coding, `11/11` `low`, `7/8` `high`).
+  - **Speed:** **`187.9 tok/s` 31-task mean** (`192.6` median, **`260.4 tok/s` CLI peak** on Math, **`251.5 tok/s`** on Code, `434 tok/s` Batch-8 prefill) — **`2.30×` mean / `3.18×` peak over `llama.cpp` base**, wall time **`168.55s → 108.61s`**.
+
+---
+
+## Track F: Bold Breakthroughs Toward 500–850+ tok/s (Next!)
+1. **`EXP-007` (Dynamic Top-P / `SafeHighK` Expert Pruning + FP16 DeltaNet SSM + Fused `HC` & Batched Refresh):** Test `k_verify = 6`, dynamic probability-mass router pruning (`min_k=4, p=0.82`), and FP16 DeltaNet SSM state (`-50%` SSM traffic) strictly gated on `>= 26/28`!
+2. **`EXP-008` (Surgical 3-Bit / Hadamard-Rotated 2-Bit Routed MoE ONLY):** Keep Dense (`HC`, `DeltaNet`, `QSA`), Shared Expert, and `blk.40` MTP in `Q4_1` and LM head in `Q8A`, while compressing the 32.2B Routed MoE experts (`41%` of `B=3` verify, `48%` of `B=5`!) by **30–50%**!
+3. **Track D (Metal 4.0 NAX Cold Prefill `> 4,000 tok/s` + 3-Tier Exact Prefix Cache `< 15 ms`)** & **Track E (Native Metal 4.0 NAX Vision `< 25 ms`)**.
