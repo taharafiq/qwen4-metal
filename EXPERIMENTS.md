@@ -43,5 +43,42 @@ Every promoted candidate must satisfy:
 
 ---
 
-## Track A: Standalone Metal 4 Engine Bring-Up (In Progress)
-Goal: Build `engine/qwen4_metal4.mm` + `engine/qwen4_kernels.metal` with **100% numerical parity vs. `llama.cpp`** on `B=1`, zero external dependencies, single fused GPU command buffer, and per-stage Metal GPU profiler (`--profile`).
+## Track A: Standalone Metal 4 Engine Bring-Up (Complete)
+Built a zero-dependency standalone Metal 4.0 inference engine (`engine/gguf.hpp`, `engine/repack.hpp`, `engine/qwen4_kernels.metal`, `engine/qwen4_metal4.mm`, `scripts/metal4_server.py`, `scripts/gguf_tokenizer.py`) implementing Qwen4-35B-A3B's complete architecture from scratch:
+- Multi-shard GGUF v3 zero-copy `mmap` loader (`Shard 1` + `Shard 2` `11.52 GB` Engram table kept RAM-only with `< 2 us` CPU `IQ4_NL` n-gram hash gather — zero GPU wired RAM wasted!).
+- 4-stream **Hyper-Connections** (`hc_rms_norm`, fused `hc_down_inject`, stream-interleaved `hc_up_mix`, fused output `hc_combine`).
+- **Layer-1 PLE Engram** (exact bigram+trigram XOR-mul-mod hash, EOS reset window, signed-sqrt gate, dilated causal conv1d `k=4, dil=3, hist=9`).
+- **30× Gated DeltaNet** (merged `wqkv_z + ssm_beta_alpha`, fused `conv1d+SiLU+true-L2`, 1-pass register-resident column-major FP32 SSM with `hk = hv % 16`, fused RMSNorm + `sigmoid(Z)`).
+- **10× Qwen Sparse Attention** (merged 5-way `Q/gate/K/V/idx_q/idx_k`, IMRoPE `[11,11,10]`, pooled indexer top-512 + FlashAttention + `sigmoid(gate)`).
+- **40× 256-Expert Top-8 MoE + Shared Expert** (1-SIMDgroup register-only router, fused 9-expert Gate+Up+SiLU, 2-row SIMD tail-packed 0-TG-memory Down+HC combine).
+
+### `EXP-002` — Standalone Metal 4 `Q8A` (`B=1`, Lossless `Q8_0` Repack) — **KEPT**
+- **Parity:** **3/3 character-for-character exact greedy token parity** with `llama.cpp` across math, science, and list prompts.
+- **Speed:** `81.89 tok/s` out of the box at full 8-bit (`104.2 tok/s` warm) — already matching `llama.cpp` `UD-Q4_K_XL` while running 8-bit weights!
+
+---
+
+## Track B: Surgical Quantization & Roofline Saturation (Complete)
+
+### `EXP-003` — Symmetric 15-Level `Q4A` Backbone + `Q8A` LM Head — **DISCARDED**
+- **31-Task Quality Gate (`results/exp003_q4a_lm8_31.json`):** `23/28 (82.1%)`, `1` degenerate (`code_grid_k` 4096-tok loop), `114.61 tok/s` mean (`141.57 tok/s` peak).
+- **Root Cause Diagnosed:** Two separate bugs caught immediately by our Day-0 gate: (1) `<tool_call>` special token stripped from regex on `agent_tool_call`, and (2) symmetric 15-level `amax/7.0f` quantization distorted the logit gap (`-1.58` vs `-0.70`) and caused thinking verbosity/looping on `code_grid_k` & `logic_race`. Also caught and eliminated shared-memory WAR races in `moe_router_topk8` & `ple_gate_conv_add` → **6/6 bit-for-bit identical logits**.
+
+### `EXP-004` — Affine `Q4_1` (`half2(scale, min)`, `gs=32`) Backbone + `Q8A` LM Head — **KEPT (PROMOTED)**
+- **Hypothesis:** Replacing 15-level symmetric `Q4A` with 16-level **Affine `Q4_1`** (`w = q * scale + min`, `q ∈ [0..15]`) halves quantization MSE while removing `- 8.0f` subtraction, paired with zero-TG-memory `moe_down_reduce_hc`, 1-SIMDgroup register-only `moe_router_topk8`, and 4-dim/SIMD `hc_up_mix`.
+- **31-Task Quality Gate (`results/exp004_q4_1_lm8_31.json`):** **`28/28 (100.0%)` core accuracy**, **`31/31 (100.0%)` total**, **`0/31` degenerates**! **BEATS `llama.cpp` `UD-Q4_K_XL` (`26/28`)** by passing BOTH `code_lru` and `code_expr_high` (`6/6` Coding, `6/6` Math, `5/5` Logic, `4/4` IFEval, `4/4` Long-Ctx, `3/3` Agentic, `3/3` Effort-Probes, `8/8` `high`)!
+- **Zero-Overhead GPU Bandwidth Audit (M5 Max `534.6 GB/s` peak):**
+  - `DeltaNet qkvz+ba`: **`520.1 GB/s` (97.3% peak)** (`0.912 ms`)
+  - `MoE gate+up (40×)`: **`498.5 GB/s` (93.2% peak)** (`0.947 ms`)
+  - `QSA proj+out (10×)`: **`475.8 GB/s` (89.0% peak)** (`0.375 ms`)
+  - `MoE down+hc (40×)`: **`426.5 GB/s` (79.8% peak)** (`0.553 ms`, up from `60%`)
+  - `LM head (248K Q8A)`: **`578.8 GB/s` (108.3% peak)** (`0.933 ms`)
+  - **CLI Peak `B=1`:** **`143.15 tok/s` (`6.99 ms/tok`)**, serial prefill **`162.5 tok/s`**, server mean `103.24 tok/s` (`114–120` warm after lazy MoE page-faulting).
+
+---
+
+## Track C: SLC Vocab Shortlist LM Head + GPU-Resident MTP + Batch-`B` Speculative Verification (In Progress)
+Goal: Smash through the `B=1` DRAM ceiling (`143 tok/s`) toward **`500–850+ tok/s`**:
+1. **C1 (`EXP-005`):** Two-Stage SLC-resident Vocab Shortlist LM Head (`540 MB → 15–20 MB` SVD shortlist + exact `Q8A` verify on Top-512 → **`0.933 ms → ~0.07 ms`**!).
+2. **C2 (`EXP-006`):** GPU-resident 1-layer MTP (`blk.40` @ Affine `Q4_1` = `38 MB` + `16 MB` SLC Draft LM = `~54 MB` in SLC → **`~0.14 ms/draft`**) + Batch-`B` (`B = 1..8`) fused parallel verification engine amortizing `1,250 MB` of dense weights across the batch + GPU expert deduplication + exact multi-step DeltaNet SSM rollback!
+3. **C3 (`EXP-007`):** `SafeHighK` + `Optimal-K` speculative scheduler ablation (`8/8` exact vs `8/4` vs `8/2` + always-on Shared Expert) strictly gated on `>= 26/28`!

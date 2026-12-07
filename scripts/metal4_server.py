@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Standalone zero-dependency OpenAI-compatible server for Qwen4-35B-A3B Metal 4 engine.
+
+Uses ONLY Python 3.10+ standard library, build/libqwen4_metal4.dylib, and
+scripts/gguf_tokenizer.py. Implements Qwen4's exact Jinja chat template,
+reasoning_effort (off/low/high/xhigh), <think> streaming parser, and
+<tool_call><function=...><parameter=...> XML tool parser.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import queue
+import random
+import re
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from gguf_tokenizer import GGUFBpeTokenizer  # noqa: E402
+
+DEFAULT_MODEL = "/Users/taha/local-models/qwen4/gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+STOP_TOKEN_IDS = {248044, 248046}  # <|endoftext|>, <|im_end|>
+THINK_END_ID = 248069              # </think>
+
+
+def _render_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("type")
+                if t == "text":
+                    parts.append(item.get("text") or "")
+                elif t in ("image", "image_url"):
+                    parts.append("<|vision_start|><|image_pad|><|vision_end|>")
+                elif t in ("video", "video_url"):
+                    parts.append("<|vision_start|><|video_pad|><|vision_end|>")
+                elif t in ("audio", "audio_url"):
+                    parts.append("<|audio_start|><|audio_pad|><|audio_end|>")
+        return "".join(parts)
+    if content is None:
+        return ""
+    return json.dumps(content, ensure_ascii=False)
+
+
+def _render_tools(tools: list[dict]) -> str:
+    lines = [
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    ]
+    for tool in tools:
+        if tool.get("type") == "function" and "function" in tool:
+            spec = tool
+        elif "function" in tool:
+            spec = {"type": "function", "function": tool["function"]}
+        else:
+            spec = {"type": "function", "function": tool}
+        lines.append(json.dumps(spec, ensure_ascii=False) + "\n")
+    lines.append(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return "".join(lines)
+
+
+def _render_tool_calls(tool_calls: list[dict]) -> str:
+    out = []
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = fn.get("name", "")
+        args = fn.get("arguments")
+        if isinstance(args, str) and args.strip():
+            try:
+                args = json.loads(args)
+            except Exception:
+                pass
+        out.append(f"<tool_call>\n<function={name}>\n")
+        if isinstance(args, dict):
+            for k, v in args.items():
+                vs = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                out.append(f"<parameter={k}>\n{vs}\n</parameter>\n")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def render_qwen4_prompt(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    effort: str = "high",
+) -> str:
+    if effort in ("none", "off", ""):
+        effort = "off"
+    elif effort not in ("xhigh", "high", "low", "off"):
+        effort = "high"
+
+    parts = [f"<|im_start|>system\nReasoning effort is set to {effort}."]
+    if tools:
+        parts.append("\n\n" + _render_tools(tools))
+    parts.append("<|im_end|>\n")
+
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "developer":
+            role = "system"
+        if role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{_render_content(msg.get('content'))}<|im_end|>\n")
+        elif role == "assistant":
+            reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            content = _render_content(msg.get("content")).strip()
+            tcs = _render_tool_calls(msg["tool_calls"]) if msg.get("tool_calls") else ""
+            parts.append(f"<|im_start|>assistant\n<think>{reasoning}</think>{content}{tcs}<|im_end|>\n")
+        elif role == "tool":
+            parts.append(f"<|im_start|>tool\n{_render_content(msg.get('content'))}\n<|im_end|>\n")
+
+    parts.append("<|im_start|>assistant\n<think>")
+    if effort == "off":
+        parts.append("</think>")
+    return "".join(parts)
+
+
+_TOOL_CALL_RE = re.compile(
+    r"(?:<tool_call>\s*)?<function=([^>\n]+)>\s*(.*?)</function>(?:\s*</tool_call>)?",
+    re.S,
+)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\s*(.*?)\s*</parameter>", re.S)
+
+
+def parse_tool_calls(text: str) -> tuple[str, list[dict]]:
+    calls = []
+    for idx, m in enumerate(_TOOL_CALL_RE.finditer(text)):
+        fname = m.group(1).strip()
+        body = m.group(2)
+        args: dict[str, Any] = {}
+        for pm in _PARAM_RE.finditer(body):
+            pk = pm.group(1).strip()
+            pv = pm.group(2).strip()
+            try:
+                args[pk] = json.loads(pv)
+            except Exception:
+                args[pk] = pv
+        calls.append({
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "index": idx,
+            "type": "function",
+            "function": {"name": fname, "arguments": json.dumps(args, ensure_ascii=False)},
+        })
+    cleaned = _TOOL_CALL_RE.sub("", text).strip()
+    return cleaned, calls
+
+
+class Metal4Runtime:
+    def __init__(self, model_path: str, quant: str, max_seq: int, metal_path: str):
+        lib_path = str(REPO_ROOT / "build" / "libqwen4_metal4.dylib")
+        self.lib = ctypes.CDLL(lib_path)
+        self.lib.qwen4_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p]
+        self.lib.qwen4_create.restype = ctypes.c_void_p
+        self.lib.qwen4_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.qwen4_reset.argtypes = [ctypes.c_void_p]
+        self.lib.qwen4_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int]
+        self.lib.qwen4_step.restype = ctypes.c_int32
+        self.lib.qwen4_get_logits.argtypes = [ctypes.c_void_p]
+        self.lib.qwen4_get_logits.restype = ctypes.POINTER(ctypes.c_float)
+        self.lib.qwen4_vocab_size.restype = ctypes.c_uint32
+
+        self.vocab_size = int(self.lib.qwen4_vocab_size())
+        t0 = time.monotonic()
+        self.tok = GGUFBpeTokenizer(model_path)
+        print(f"[server] Tokenizer loaded in {(time.monotonic()-t0)*1000:.1f} ms (vocab={len(self.tok.id_to_bytes)})", file=sys.stderr)
+
+        self.handle = self.lib.qwen4_create(
+            model_path.encode(),
+            quant.encode(),
+            ctypes.c_uint32(max_seq),
+            metal_path.encode(),
+        )
+        if not self.handle:
+            raise RuntimeError("qwen4_create failed")
+        self.quant = quant
+        self.max_seq = max_seq
+        self.lock = threading.Lock()
+
+    def sample_from_logits(self, temperature: float, top_p: float, top_k: int) -> int:
+        ptr = self.lib.qwen4_get_logits(self.handle)
+        # Fast Python top-k sampling over 248K floats (only used when temp > 0)
+        V = self.vocab_size
+        vals = ptr[:V]
+        k = max(1, min(top_k if top_k > 0 else 40, V))
+        # Find top-k indices
+        top_idx = sorted(range(V), key=lambda i: vals[i], reverse=True)[:k]
+        mx = vals[top_idx[0]]
+        inv_t = 1.0 / max(temperature, 1e-5)
+        probs = [math.exp((vals[i] - mx) * inv_t) for i in top_idx]
+        s = sum(probs)
+        probs = [p / s for p in probs]
+        if top_p < 1.0:
+            cum = 0.0
+            cut = 1
+            for j, p in enumerate(probs):
+                cum += p
+                cut = j + 1
+                if cum >= top_p:
+                    break
+            top_idx = top_idx[:cut]
+            probs = probs[:cut]
+            s = sum(probs)
+            probs = [p / s for p in probs]
+        r = random.random()
+        acc = 0.0
+        for tid, p in zip(top_idx, probs):
+            acc += p
+            if r <= acc:
+                return tid
+        return top_idx[-1]
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        in_thinking: bool,
+        on_piece=None,
+    ) -> dict[str, Any]:
+        with self.lock:
+            self.lib.qwen4_reset(self.handle)
+            t_pf0 = time.monotonic()
+            n_prompt = len(prompt_ids)
+            next_tok = 0
+            for i, tid in enumerate(prompt_ids):
+                is_last = 1 if (i + 1 == n_prompt) else 0
+                next_tok = int(self.lib.qwen4_step(self.handle, int(tid), is_last))
+            if temperature > 0.0:
+                next_tok = self.sample_from_logits(temperature, top_p, top_k)
+            t_pf1 = time.monotonic()
+            prompt_ms = (t_pf1 - t_pf0) * 1000.0
+
+            gen_ids: list[int] = []
+            reason_bytes = bytearray()
+            content_bytes = bytearray()
+            thinking = in_thinking
+            finish_reason = "length"
+
+            t_dec0 = time.monotonic()
+            for step_i in range(max_tokens):
+                tok = next_tok
+                if tok in STOP_TOKEN_IDS:
+                    finish_reason = "stop"
+                    break
+                gen_ids.append(tok)
+
+                if thinking and tok == THINK_END_ID:
+                    thinking = False
+                else:
+                    piece_b = self.tok.decode_piece(tok)
+                    if thinking:
+                        reason_bytes.extend(piece_b)
+                    else:
+                        content_bytes.extend(piece_b)
+                    if on_piece is not None:
+                        piece_s = piece_b.decode("utf-8", errors="replace")
+                        if piece_s:
+                            on_piece(thinking, piece_s)
+
+                if step_i + 1 < max_tokens:
+                    next_tok = int(self.lib.qwen4_step(self.handle, int(tok), 1))
+                    if temperature > 0.0:
+                        next_tok = self.sample_from_logits(temperature, top_p, top_k)
+
+            t_dec1 = time.monotonic()
+            dec_ms = (t_dec1 - t_dec0) * 1000.0
+            n_gen = len(gen_ids)
+            # First generated token came from the last prefill step; timed decode steps = max(n_gen - 1, 1)
+            timed_steps = max(n_gen - 1, 1) if n_gen > 1 else 1
+            pred_tps = (timed_steps / (dec_ms / 1000.0)) if dec_ms > 0 else 0.0
+            pf_tps = (n_prompt / (prompt_ms / 1000.0)) if prompt_ms > 0 else 0.0
+
+            reasoning_str = reason_bytes.decode("utf-8", errors="replace")
+            raw_content = content_bytes.decode("utf-8", errors="replace")
+            content_str, tool_calls = parse_tool_calls(raw_content)
+            if tool_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+
+            return {
+                "content": content_str,
+                "reasoning": reasoning_str,
+                "tool_calls": tool_calls,
+                "finish_reason": finish_reason,
+                "prompt_tokens": n_prompt,
+                "completion_tokens": n_gen,
+                "timings": {
+                    "prompt_n": n_prompt,
+                    "prompt_ms": round(prompt_ms, 2),
+                    "prompt_per_second": round(pf_tps, 2),
+                    "predicted_n": n_gen,
+                    "predicted_ms": round(dec_ms, 2),
+                    "predicted_per_second": round(pred_tps, 2),
+                },
+            }
+
+
+def make_handler(rt: Metal4Runtime, model_id: str):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith("/health"):
+                self._send_json(200, {"status": "ok", "quant": rt.quant})
+            elif self.path.startswith("/v1/models"):
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{"id": model_id, "object": "model", "owned_by": "qwen4-metal4"}],
+                })
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw.decode("utf-8"))
+
+            if self.path.startswith("/v1/chat/completions"):
+                self._handle_chat(req)
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def _handle_chat(self, req: dict):
+            messages = req.get("messages") or []
+            tools = req.get("tools")
+            kwargs = req.get("chat_template_kwargs") or {}
+            effort = req.get("reasoning_effort") or kwargs.get("reasoning_effort")
+            if effort is None:
+                if kwargs.get("enable_thinking") is False:
+                    effort = "off"
+                else:
+                    effort = "high"
+            if effort in ("none", "off"):
+                effort = "off"
+
+            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
+            temperature = float(req.get("temperature", 0.0))
+            top_p = float(req.get("top_p", 1.0))
+            top_k = int(req.get("top_k", 20))
+            stream = bool(req.get("stream", False))
+
+            prompt_str = render_qwen4_prompt(messages, tools=tools, effort=effort)
+            prompt_ids = rt.tok.encode(prompt_str, parse_special=True)
+            in_thinking = (effort != "off")
+            cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+            created = int(time.time())
+
+            if not stream:
+                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking)
+                msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
+                if res["reasoning"]:
+                    msg["reasoning_content"] = res["reasoning"]
+                if res["tool_calls"]:
+                    msg["tool_calls"] = res["tool_calls"]
+                self._send_json(200, {
+                    "id": cid,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": res["finish_reason"]}],
+                    "usage": {
+                        "prompt_tokens": res["prompt_tokens"],
+                        "completion_tokens": res["completion_tokens"],
+                        "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                    },
+                    "timings": res["timings"],
+                })
+                return
+
+            # Streaming SSE response
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            # Async SSE writer queue so TCP flush never stalls between Metal command buffers
+            sse_q: queue.Queue = queue.Queue()
+
+            def _writer_loop():
+                while True:
+                    item = sse_q.get()
+                    if item is None:
+                        break
+                    try:
+                        self.wfile.write(item)
+                        self.wfile.flush()
+                    except Exception:
+                        break
+
+            writer_th = threading.Thread(target=_writer_loop, daemon=True)
+            writer_th.start()
+
+            def write_sse(obj: dict):
+                line = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+                sse_q.put(line)
+
+            # Buffer content if tools are present so XML tool_calls parse cleanly
+            has_tools = bool(tools)
+
+            def on_piece(is_think: bool, txt: str):
+                if not is_think and has_tools:
+                    return
+                delta = {"reasoning_content": txt} if is_think else {"content": txt}
+                write_sse({
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                })
+
+            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, on_piece=on_piece)
+
+            if has_tools:
+                final_delta: dict[str, Any] = {}
+                if res["content"]:
+                    final_delta["content"] = res["content"]
+                if res["tool_calls"]:
+                    final_delta["tool_calls"] = res["tool_calls"]
+                if final_delta:
+                    write_sse({
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": final_delta, "finish_reason": None}],
+                    })
+
+            write_sse({
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
+                "usage": {
+                    "prompt_tokens": res["prompt_tokens"],
+                    "completion_tokens": res["completion_tokens"],
+                    "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                },
+                "timings": res["timings"],
+            })
+            sse_q.put(b"data: [DONE]\n\n")
+            sse_q.put(None)
+            writer_th.join(timeout=10)
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--quant", default="q4a_lm8", choices=["q8a", "q4a_lm8", "q4a"])
+    ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--port", type=int, default=8004)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--metal", default=str(REPO_ROOT / "engine" / "qwen4_kernels.metal"))
+    ap.add_argument("--model-id", default="qwen4-35b-a3b")
+    args = ap.parse_args()
+
+    rt = Metal4Runtime(args.model, args.quant, args.ctx, args.metal)
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.model_id))
+    print(f"[server] Listening on http://{args.host}:{args.port}/v1 (quant={args.quant}, ctx={args.ctx})", file=sys.stderr, flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
