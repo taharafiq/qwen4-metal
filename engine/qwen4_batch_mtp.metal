@@ -224,7 +224,7 @@ kernel void hc_rms_norm_batch_kernel(
     for (uint i = tid; i < 2048; i += 256) y[i] = x[i] * inv * w[i];
 }
 
-// Overflow-proof FP32 group dot for hc_down_inject (where xn = res_hc_norm * w_hc_norm has large outlier channels!)
+// Unpack-Once FP32 group dot for hc_down_inject (unpacks Q4 ONCE outside b-loop, 100% FP32 exact!)
 static inline void dot_group_q4a_batch_const(
         uint4 pack,
         half2 sm,
@@ -233,22 +233,27 @@ static inline void dot_group_q4a_batch_const(
         uint g_f4_off,
         thread float* acc) {
     float sc = float(sm.x), mn = float(sm.y);
+    float a[MAX_B], sx[MAX_B];
     #pragma unroll
-    for (uint b = 0; b < B_CONST; ++b) {
-        const device float4* xb = x_base + (ulong)b * x_stride_f4 + g_f4_off;
-        float a = 0.0f, sx = 0.0f;
+    for (uint b = 0; b < B_CONST; ++b) { a[b] = 0.0f; sx[b] = 0.0f; }
+
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint v = pack[w];
+        float4 q0 = float4(as_type<uchar4>(v & 0x0F0F0F0Fu));
+        float4 q1 = float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu));
+        uint off = g_f4_off + w * 2;
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            uint v = pack[w];
-            float4 x0 = xb[w * 2];
-            float4 x1 = xb[w * 2 + 1];
+        for (uint b = 0; b < B_CONST; ++b) {
+            const device float4* xb = x_base + (ulong)b * x_stride_f4 + off;
+            float4 x0 = xb[0], x1 = xb[1];
+            a[b] += dot(q0, x0) + dot(q1, x1);
             float4 xs = x0 + x1;
-            sx += (xs.x + xs.y) + (xs.z + xs.w);
-            a  += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), x0)
-                + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), x1);
+            sx[b] += (xs.x + xs.y) + (xs.z + xs.w);
         }
-        acc[b] += a * sc + sx * mn;
     }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) acc[b] += a[b] * sc + sx[b] * mn;
 }
 
 kernel void gemv_q4a_hc_down_inject_batch(
@@ -318,21 +323,28 @@ kernel void gemv_q4a_hc_up_mix_batch(
     half2 sm   = W_s[wrow * 8 + g];
     float sc   = float(sm.x), mn = float(sm.y);
 
+    float a[MAX_B], sx[MAX_B];
     #pragma unroll
-    for (uint b = 0; b < B_CONST; ++b) {
-        float a = 0.0f, sx = 0.0f;
+    for (uint b = 0; b < B_CONST; ++b) { a[b] = 0.0f; sx[b] = 0.0f; }
+
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint v = pack[w];
+        float4 q0 = float4(as_type<uchar4>(v & 0x0F0F0F0Fu));
+        float4 q1 = float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu));
+        uint off = g * 8 + w * 2;
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            uint v = pack[w];
-            uint off = g * 8 + w * 2;
+        for (uint b = 0; b < B_CONST; ++b) {
             float4 x0 = s_lo[b][off];
             float4 x1 = s_lo[b][off + 1];
+            a[b] += dot(q0, x0) + dot(q1, x1);
             float4 xs = x0 + x1;
-            sx += (xs.x + xs.y) + (xs.z + xs.w);
-            a  += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), x0)
-                + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), x1);
+            sx[b] += (xs.x + xs.y) + (xs.z + xs.w);
         }
-        float d = a * sc + sx * mn;
+    }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        float d = a[b] * sc + sx[b] * mn;
         float dot_c = reduce8(d);
         float term = (g == 0) ? (xn[b * 8192 + c * 2048 + j] * sigmoid_f(dot_c)) : 0.0f;
         float smix = simd_sum(term);
@@ -639,8 +651,8 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
         const device float* ssm_a    [[buffer(2)]],
         const device float* ssm_dt   [[buffer(3)]],
         const device float* ssm_norm [[buffer(4)]],
-        const device float* ssm_in   [[buffer(5)]],
-        device float*       ssm_out  [[buffer(6)]],
+        const device half*  ssm_in   [[buffer(5)]],
+        device half*        ssm_out  [[buffer(6)]],
         device float*       out_buf  [[buffer(7)]],
         device float*       rep_kvgb [[buffer(8)]],
         constant uint&      B        [[buffer(9)]],
@@ -659,10 +671,10 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
     const uint j     = tid & 127;
     const uint i0    = chunk * 32;
 
-    const device float* M_in = ssm_in + hv * 16384;
+    const device half* M_in = ssm_in + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = M_in[(i0 + k) * 128 + j];
+    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M_in[(i0 + k) * 128 + j]);
 
     float a_h  = ssm_a[hv];
     float dt_h = ssm_dt[hv];
@@ -729,14 +741,14 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    device float* M_out = ssm_out + hv * 16384;
+    device half* M_out = ssm_out + hv * 16384;
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M_out[(i0 + k) * 128 + j] = m_reg[k];
+    for (uint k = 0; k < 32; ++k) M_out[(i0 + k) * 128 + j] = half(m_reg[k]);
 }
 
 kernel void deltanet_ssm_commit_kernel(
         const device float* rep_kvgb [[buffer(0)]],
-        device float*       ssm_M    [[buffer(1)]],
+        device half*        ssm_M    [[buffer(1)]],
         constant uint&      n_accept [[buffer(2)]],
         uint hv  [[threadgroup_position_in_grid]],
         uint tid [[thread_position_in_threadgroup]]) {
@@ -748,10 +760,10 @@ kernel void deltanet_ssm_commit_kernel(
     const uint j     = tid & 127;
     const uint i0    = chunk * 32;
 
-    device float* M = ssm_M + hv * 16384;
+    device half* M = ssm_M + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = M[(i0 + k) * 128 + j];
+    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M[(i0 + k) * 128 + j]);
 
     for (uint b = 0; b < n_accept; ++b) {
         const device float* rep_b = rep_kvgb + b * 6208;
@@ -778,7 +790,7 @@ kernel void deltanet_ssm_commit_kernel(
     }
 
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = m_reg[k];
+    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = half(m_reg[k]);
 }
 
 // ============================================================================
@@ -1262,22 +1274,31 @@ kernel void moe_down_dedup_2d_batch_q4a(
         return;
     }
 
-    // Shared multi-token path (reads pack ONCE, scalar a/sx = ZERO spill!)
+    // Shared multi-token path (unpacks Q4 ONCE outside b-loop, 100% FP32 exact!)
+    float a[MAX_B], sx[MAX_B];
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) { a[b] = 0.0f; sx[b] = 0.0f; }
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint v = pack[w];
+        float4 q0 = float4(as_type<uchar4>(v & 0x0F0F0F0Fu));
+        float4 q1 = float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu));
+        uint off = g * 8 + w * 2;
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            if (mask & (1u << b)) {
+                const device float4* xb = mid_in + ((ulong)slot * MAX_B + b) * 128 + off;
+                float4 x0 = xb[0], x1 = xb[1];
+                a[b] += dot(q0, x0) + dot(q1, x1);
+                float4 xs = x0 + x1;
+                sx[b] += (xs.x + xs.y) + (xs.z + xs.w);
+            }
+        }
+    }
     #pragma unroll
     for (uint b = 0; b < B_CONST; ++b) {
         if (mask & (1u << b)) {
-            const device float4* xb = mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8;
-            float a = 0.0f, sx = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint v = pack[w];
-                float4 x0 = xb[w * 2], x1 = xb[w * 2 + 1];
-                float4 xs = x0 + x1;
-                sx += (xs.x + xs.y) + (xs.z + xs.w);
-                a  += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), x0)
-                    + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), x1);
-            }
-            float dot_e = reduce16(a * sc + sx * mn);
+            float dot_e = reduce16(a[b] * sc + sx[b] * mn);
             if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
         }
     }
@@ -1448,5 +1469,465 @@ kernel void lm_shortlist_argmax1024_batch_kernel(
             if (s_v[i] > fv || (s_v[i] == fv && s_i[i] < fi)) { fv = s_v[i]; fi = s_i[i]; }
         }
         out_toks[b] = fi;
+    }
+}
+
+
+// ============================================================================
+// 8. EXP-008: WHT32 + 2-Bit/3-Bit Gaussian Lloyd-Max Routed MoE Kernels!
+//    LM2: 8B q (uint2) + 2B half scale = 0.3125 B/elem (-50% MoE DRAM, ZERO min!)
+//    LM3: 12B q (3*uint) + 2B half scale = 0.4375 B/elem (-30% MoE DRAM, 15.6dB!)
+// ============================================================================
+constant float LM2_CB_DEV[4]  = { -1.5104f, -0.4528f, 0.4528f, 1.5104f };
+constant float LM3_MAG_DEV[4] = {  0.2451f,  0.7560f, 1.3439f, 2.1519f };
+
+static inline float wht32_simd(float v, uint lid) {
+    #pragma unroll
+    for (uint stride = 1; stride < 32; stride <<= 1) {
+        float other = simd_shuffle_xor(v, stride);
+        v = ((lid & stride) == 0u) ? (v + other) : (other - v);
+    }
+    return v * 0.1767766953f;
+}
+
+// Grid: (16, B, 1), TG: 128 threads (4 SGs = 4 blocks of 32 -> 64 blocks = 2048 floats/token)
+kernel void wht32_vec2048_batch_kernel(
+        const device float* src [[buffer(0)]],
+        device float*       dst [[buffer(1)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
+    uint blk = tgid.x * 4 + sid;
+    uint b   = tgid.y;
+    ulong off = (ulong)b * 2048 + blk * 32 + lid;
+    dst[off] = wht32_simd(src[off], lid);
+}
+
+// In-place WHT32 on routed MoE mid_out (ONLY slots 0..n_uniq-1; Shared Expert untouched!)
+// Grid: (4, max_slots, 1), TG: 128 threads (4 SGs -> 16 blocks = 512 floats per (slot, b))
+kernel void wht32_moe_mid_batch_kernel(
+        device float*       mid_buf    [[buffer(0)]],
+        const device uint*  uniq_masks [[buffer(1)]],
+        const device uint*  n_uniq_buf [[buffer(2)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
+    uint slot = tgid.y;
+    if (slot >= n_uniq_buf[0]) return;
+    uint mask = uniq_masks[slot];
+    uint blk  = tgid.x * 4 + sid;
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        if (mask & (1u << b)) {
+            ulong off = ((ulong)slot * MAX_B + b) * 512 + blk * 32 + lid;
+            mid_buf[off] = wht32_simd(mid_buf[off], lid);
+        }
+    }
+}
+
+static inline float4 unpack_lm2_4(uint packed_b4) {
+    // Branchless register-only Lloyd-Max {-1.5104, -0.4528, +0.4528, +1.5104} (ZERO constant-cache loads!)
+    uchar4 u = as_type<uchar4>(packed_b4);
+    float4 mag = select(float4(0.4528f), float4(1.5104f), (u == uchar4(0)) | (u == uchar4(3)));
+    return select(-mag, mag, u >= uchar4(2));
+}
+
+static inline float dot_group_lm2(uint2 q, const device float4* x4, half sc) {
+    float a = 0.0f;
+    uint v0 = q.x;
+    a += dot(unpack_lm2_4( v0       & 0x03030303u), x4[0]);
+    a += dot(unpack_lm2_4((v0 >> 2) & 0x03030303u), x4[1]);
+    a += dot(unpack_lm2_4((v0 >> 4) & 0x03030303u), x4[2]);
+    a += dot(unpack_lm2_4((v0 >> 6) & 0x03030303u), x4[3]);
+    uint v1 = q.y;
+    a += dot(unpack_lm2_4( v1       & 0x03030303u), x4[4]);
+    a += dot(unpack_lm2_4((v1 >> 2) & 0x03030303u), x4[5]);
+    a += dot(unpack_lm2_4((v1 >> 4) & 0x03030303u), x4[6]);
+    a += dot(unpack_lm2_4((v1 >> 6) & 0x03030303u), x4[7]);
+    return a * float(sc);
+}
+
+static inline float4 unpack_lm3_4(uint packed_b4, uint sb4) {
+    // Branchless register-only 3-bit Lloyd-Max magnitudes {0.2451, 0.7560, 1.3439, 2.1519}
+    uchar4 u = as_type<uchar4>(packed_b4);
+    float4 m01 = select(float4(0.2451f), float4(0.7560f), (u & uchar4(1)) != uchar4(0));
+    float4 m23 = select(float4(1.3439f), float4(2.1519f), (u & uchar4(1)) != uchar4(0));
+    float4 m   = select(m01, m23, u >= uchar4(2));
+    bool4 neg  = bool4((sb4 & 1u) != 0u, (sb4 & 2u) != 0u, (sb4 & 4u) != 0u, (sb4 & 8u) != 0u);
+    return select(m, -m, neg);
+}
+
+static inline float dot_group_lm3(uint w0, uint w1, uint ws, const device float4* x4, half sc) {
+    float a = 0.0f;
+    a += dot(unpack_lm3_4( w0       & 0x03030303u,  ws        & 0xFu), x4[0]);
+    a += dot(unpack_lm3_4((w0 >> 2) & 0x03030303u, (ws >>  4) & 0xFu), x4[1]);
+    a += dot(unpack_lm3_4((w0 >> 4) & 0x03030303u, (ws >>  8) & 0xFu), x4[2]);
+    a += dot(unpack_lm3_4((w0 >> 6) & 0x03030303u, (ws >> 12) & 0xFu), x4[3]);
+    a += dot(unpack_lm3_4( w1       & 0x03030303u, (ws >> 16) & 0xFu), x4[4]);
+    a += dot(unpack_lm3_4((w1 >> 2) & 0x03030303u, (ws >> 20) & 0xFu), x4[5]);
+    a += dot(unpack_lm3_4((w1 >> 4) & 0x03030303u, (ws >> 24) & 0xFu), x4[6]);
+    a += dot(unpack_lm3_4((w1 >> 6) & 0x03030303u, (ws >> 28) & 0xFu), x4[7]);
+    return a * float(sc);
+}
+
+// MoE Gate+Up+SiLU Batch for WHT32-LM2 Routed Experts + Q4_1 Shared Expert!
+kernel void moe_gate_up_dedup_batch_lm2(
+        const device uint2*  Wg_exp_q   [[buffer(0)]],
+        const device half*   Wg_exp_s   [[buffer(1)]],
+        const device uint2*  Wu_exp_q   [[buffer(2)]],
+        const device half*   Wu_exp_s   [[buffer(3)]],
+        const device uint4*  Wg_sh_q    [[buffer(4)]],
+        const device half2*  Wg_sh_s    [[buffer(5)]],
+        const device uint4*  Wu_sh_q    [[buffer(6)]],
+        const device half2*  Wu_sh_s    [[buffer(7)]],
+        const device float4* x_raw      [[buffer(8)]],
+        const device float4* x_wht      [[buffer(9)]],
+        const device uint*   uniq_ids   [[buffer(10)]],
+        const device uint*   uniq_masks [[buffer(11)]],
+        const device uint*   n_uniq_buf [[buffer(12)]],
+        device float*        mid_out    [[buffer(13)]],
+        constant uint&       max_slots  [[buffer(14)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
+    uint row  = tgid.x * 4 + sid;
+    uint slot = tgid.y;
+    if (row >= 512) return;
+
+    // Shared expert stays full Affine Q4_1 on unrotated x_raw!
+    if (slot == max_slots) {
+        const device uint4* g_q = Wg_sh_q + (ulong)row * 64;
+        const device half2* g_s = Wg_sh_s + (ulong)row * 64;
+        const device uint4* u_q = Wu_sh_q + (ulong)row * 64;
+        const device half2* u_s = Wu_sh_s + (ulong)row * 64;
+        float ag[MAX_B], au[MAX_B];
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) { ag[b] = 0.0f; au[b] = 0.0f; }
+        #pragma unroll
+        for (uint g = lid; g < 64; g += 32) {
+            uint4 gp = g_q[g], up = u_q[g];
+            half2 gs = g_s[g], us = u_s[g];
+            float gsc = float(gs.x), gmn = float(gs.y);
+            float usc = float(us.x), umn = float(us.y);
+            #pragma unroll
+            for (uint b = 0; b < B_CONST; ++b) {
+                const device float4* xb = x_raw + b * 512 + g * 8;
+                float ga = 0.0f, ua = 0.0f, sx = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float4 x0 = xb[w * 2], x1 = xb[w * 2 + 1];
+                    float4 xs = x0 + x1;
+                    sx += (xs.x + xs.y) + (xs.z + xs.w);
+                    uint gv = gp[w];
+                    ga += dot(float4(as_type<uchar4>(gv & 0x0F0F0F0Fu)), x0)
+                        + dot(float4(as_type<uchar4>((gv >> 4) & 0x0F0F0F0Fu)), x1);
+                    uint uv = up[w];
+                    ua += dot(float4(as_type<uchar4>(uv & 0x0F0F0F0Fu)), x0)
+                        + dot(float4(as_type<uchar4>((uv >> 4) & 0x0F0F0F0Fu)), x1);
+                }
+                ag[b] += ga * gsc + sx * gmn;
+                au[b] += ua * usc + sx * umn;
+            }
+        }
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            float sg = simd_sum(ag[b]), su = simd_sum(au[b]);
+            if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(sg) * su;
+        }
+        return;
+    }
+
+    if (slot >= n_uniq_buf[0]) return;
+    uint mask = uniq_masks[slot];
+    ulong erow = (ulong)uniq_ids[slot] * 512 + row;
+    const device uint2* g_q = Wg_exp_q + erow * 64;
+    const device half*  g_s = Wg_exp_s + erow * 64;
+    const device uint2* u_q = Wu_exp_q + erow * 64;
+    const device half*  u_s = Wu_exp_s + erow * 64;
+
+    if ((mask & (mask - 1u)) == 0u) {
+        uint b = ctz(mask);
+        const device float4* xb = x_wht + b * 512;
+        float ag = 0.0f, au = 0.0f;
+        #pragma unroll
+        for (uint g = lid; g < 64; g += 32) {
+            const device float4* xg = xb + g * 8;
+            ag += dot_group_lm2(g_q[g], xg, g_s[g]);
+            au += dot_group_lm2(u_q[g], xg, u_s[g]);
+        }
+        ag = simd_sum(ag); au = simd_sum(au);
+        if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(ag) * au;
+        return;
+    }
+
+    float ag[MAX_B], au[MAX_B];
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) { ag[b] = 0.0f; au[b] = 0.0f; }
+    #pragma unroll
+    for (uint g = lid; g < 64; g += 32) {
+        uint2 gp = g_q[g], up = u_q[g];
+        half  gs = g_s[g], us = u_s[g];
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            if (mask & (1u << b)) {
+                const device float4* xg = x_wht + b * 512 + g * 8;
+                ag[b] += dot_group_lm2(gp, xg, gs);
+                au[b] += dot_group_lm2(up, xg, us);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        if (mask & (1u << b)) {
+            float sg = simd_sum(ag[b]), su = simd_sum(au[b]);
+            if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(sg) * su;
+        }
+    }
+}
+
+// MoE Gate+Up+SiLU Batch for WHT32-LM3 Routed Experts + Q4_1 Shared Expert!
+kernel void moe_gate_up_dedup_batch_lm3(
+        const device uint*   Wg_exp_q   [[buffer(0)]],
+        const device half*   Wg_exp_s   [[buffer(1)]],
+        const device uint*   Wu_exp_q   [[buffer(2)]],
+        const device half*   Wu_exp_s   [[buffer(3)]],
+        const device uint4*  Wg_sh_q    [[buffer(4)]],
+        const device half2*  Wg_sh_s    [[buffer(5)]],
+        const device uint4*  Wu_sh_q    [[buffer(6)]],
+        const device half2*  Wu_sh_s    [[buffer(7)]],
+        const device float4* x_raw      [[buffer(8)]],
+        const device float4* x_wht      [[buffer(9)]],
+        const device uint*   uniq_ids   [[buffer(10)]],
+        const device uint*   uniq_masks [[buffer(11)]],
+        const device uint*   n_uniq_buf [[buffer(12)]],
+        device float*        mid_out    [[buffer(13)]],
+        constant uint&       max_slots  [[buffer(14)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
+    uint row  = tgid.x * 4 + sid;
+    uint slot = tgid.y;
+    if (row >= 512) return;
+
+    if (slot == max_slots) {
+        const device uint4* g_q = Wg_sh_q + (ulong)row * 64;
+        const device half2* g_s = Wg_sh_s + (ulong)row * 64;
+        const device uint4* u_q = Wu_sh_q + (ulong)row * 64;
+        const device half2* u_s = Wu_sh_s + (ulong)row * 64;
+        float ag[MAX_B], au[MAX_B];
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) { ag[b] = 0.0f; au[b] = 0.0f; }
+        #pragma unroll
+        for (uint g = lid; g < 64; g += 32) {
+            uint4 gp = g_q[g], up = u_q[g];
+            half2 gs = g_s[g], us = u_s[g];
+            float gsc = float(gs.x), gmn = float(gs.y);
+            float usc = float(us.x), umn = float(us.y);
+            #pragma unroll
+            for (uint b = 0; b < B_CONST; ++b) {
+                const device float4* xb = x_raw + b * 512 + g * 8;
+                float ga = 0.0f, ua = 0.0f, sx = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float4 x0 = xb[w * 2], x1 = xb[w * 2 + 1];
+                    float4 xs = x0 + x1;
+                    sx += (xs.x + xs.y) + (xs.z + xs.w);
+                    uint gv = gp[w];
+                    ga += dot(float4(as_type<uchar4>(gv & 0x0F0F0F0Fu)), x0)
+                        + dot(float4(as_type<uchar4>((gv >> 4) & 0x0F0F0F0Fu)), x1);
+                    uint uv = up[w];
+                    ua += dot(float4(as_type<uchar4>(uv & 0x0F0F0F0Fu)), x0)
+                        + dot(float4(as_type<uchar4>((uv >> 4) & 0x0F0F0F0Fu)), x1);
+                }
+                ag[b] += ga * gsc + sx * gmn;
+                au[b] += ua * usc + sx * umn;
+            }
+        }
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            float sg = simd_sum(ag[b]), su = simd_sum(au[b]);
+            if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(sg) * su;
+        }
+        return;
+    }
+
+    if (slot >= n_uniq_buf[0]) return;
+    uint mask = uniq_masks[slot];
+    ulong erow = (ulong)uniq_ids[slot] * 512 + row;
+    const device uint* g_q = Wg_exp_q + erow * 192; // 64 groups * 3 uints
+    const device half* g_s = Wg_exp_s + erow * 64;
+    const device uint* u_q = Wu_exp_q + erow * 192;
+    const device half* u_s = Wu_exp_s + erow * 64;
+
+    if ((mask & (mask - 1u)) == 0u) {
+        uint b = ctz(mask);
+        const device float4* xb = x_wht + b * 512;
+        float ag = 0.0f, au = 0.0f;
+        #pragma unroll
+        for (uint g = lid; g < 64; g += 32) {
+            const device float4* xg = xb + g * 8;
+            ag += dot_group_lm3(g_q[g*3+0], g_q[g*3+1], g_q[g*3+2], xg, g_s[g]);
+            au += dot_group_lm3(u_q[g*3+0], u_q[g*3+1], u_q[g*3+2], xg, u_s[g]);
+        }
+        ag = simd_sum(ag); au = simd_sum(au);
+        if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(ag) * au;
+        return;
+    }
+
+    float ag[MAX_B], au[MAX_B];
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) { ag[b] = 0.0f; au[b] = 0.0f; }
+    #pragma unroll
+    for (uint g = lid; g < 64; g += 32) {
+        uint gw0 = g_q[g*3+0], gw1 = g_q[g*3+1], gws = g_q[g*3+2]; half gs = g_s[g];
+        uint uw0 = u_q[g*3+0], uw1 = u_q[g*3+1], uws = u_q[g*3+2]; half us = u_s[g];
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            if (mask & (1u << b)) {
+                const device float4* xg = x_wht + b * 512 + g * 8;
+                ag[b] += dot_group_lm3(gw0, gw1, gws, xg, gs);
+                au[b] += dot_group_lm3(uw0, uw1, uws, xg, us);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        if (mask & (1u << b)) {
+            float sg = simd_sum(ag[b]), su = simd_sum(au[b]);
+            if (lid == 0) mid_out[((ulong)slot * MAX_B + b) * 512 + row] = silu_f(sg) * su;
+        }
+    }
+}
+
+// 2D Expert-Parallel MoE Down Batch for WHT32-LM2 Routed + Q4_1 Shared Expert!
+kernel void moe_down_dedup_2d_batch_lm2(
+        const device uint2*  Wd_exp_q   [[buffer(0)]],
+        const device half*   Wd_exp_s   [[buffer(1)]],
+        const device uint4*  Wd_sh_q    [[buffer(2)]],
+        const device half2*  Wd_sh_s    [[buffer(3)]],
+        const device float4* mid_in     [[buffer(4)]],
+        const device uint*   uniq_ids   [[buffer(5)]],
+        const device uint*   uniq_masks [[buffer(6)]],
+        const device uint*   n_uniq_buf [[buffer(7)]],
+        device float*        down_part  [[buffer(8)]],
+        constant uint&       max_slots  [[buffer(9)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]) {
+    uint local_row = tid >> 4;
+    uint g         = tid & 15;
+    uint row       = tgid.x * 8 + local_row;
+    uint slot      = tgid.y;
+    if (row >= 2048) return;
+
+    if (slot == max_slots) {
+        uint4 pack = Wd_sh_q[(ulong)row * 16 + g];
+        half2 sm   = Wd_sh_s[(ulong)row * 16 + g];
+        float sc = float(sm.x), mn = float(sm.y);
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            const device float4* xb = mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8;
+            float a = 0.0f, sx = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint v = pack[w];
+                float4 x0 = xb[w * 2], x1 = xb[w * 2 + 1];
+                float4 xs = x0 + x1;
+                sx += (xs.x + xs.y) + (xs.z + xs.w);
+                a  += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), x0)
+                    + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), x1);
+            }
+            float dot_e = reduce16(a * sc + sx * mn);
+            if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        }
+        return;
+    }
+
+    if (slot >= n_uniq_buf[0]) return;
+    uint mask = uniq_masks[slot];
+    ulong erow = (ulong)uniq_ids[slot] * 2048 + row;
+    uint2 q = Wd_exp_q[erow * 16 + g];
+    half  s = Wd_exp_s[erow * 16 + g];
+
+    if ((mask & (mask - 1u)) == 0u) {
+        uint b = ctz(mask);
+        float d = dot_group_lm2(q, mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8, s);
+        float dot_e = reduce16(d);
+        if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        return;
+    }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        if (mask & (1u << b)) {
+            float d = dot_group_lm2(q, mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8, s);
+            float dot_e = reduce16(d);
+            if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        }
+    }
+}
+
+// 2D Expert-Parallel MoE Down Batch for WHT32-LM3 Routed + Q4_1 Shared Expert!
+kernel void moe_down_dedup_2d_batch_lm3(
+        const device uint*   Wd_exp_q   [[buffer(0)]],
+        const device half*   Wd_exp_s   [[buffer(1)]],
+        const device uint4*  Wd_sh_q    [[buffer(2)]],
+        const device half2*  Wd_sh_s    [[buffer(3)]],
+        const device float4* mid_in     [[buffer(4)]],
+        const device uint*   uniq_ids   [[buffer(5)]],
+        const device uint*   uniq_masks [[buffer(6)]],
+        const device uint*   n_uniq_buf [[buffer(7)]],
+        device float*        down_part  [[buffer(8)]],
+        constant uint&       max_slots  [[buffer(9)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]) {
+    uint local_row = tid >> 4;
+    uint g         = tid & 15;
+    uint row       = tgid.x * 8 + local_row;
+    uint slot      = tgid.y;
+    if (row >= 2048) return;
+
+    if (slot == max_slots) {
+        uint4 pack = Wd_sh_q[(ulong)row * 16 + g];
+        half2 sm   = Wd_sh_s[(ulong)row * 16 + g];
+        float sc = float(sm.x), mn = float(sm.y);
+        #pragma unroll
+        for (uint b = 0; b < B_CONST; ++b) {
+            const device float4* xb = mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8;
+            float a = 0.0f, sx = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint v = pack[w];
+                float4 x0 = xb[w * 2], x1 = xb[w * 2 + 1];
+                float4 xs = x0 + x1;
+                sx += (xs.x + xs.y) + (xs.z + xs.w);
+                a  += dot(float4(as_type<uchar4>(v & 0x0F0F0F0Fu)), x0)
+                    + dot(float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)), x1);
+            }
+            float dot_e = reduce16(a * sc + sx * mn);
+            if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        }
+        return;
+    }
+
+    if (slot >= n_uniq_buf[0]) return;
+    uint mask = uniq_masks[slot];
+    ulong erow = (ulong)uniq_ids[slot] * 2048 + row;
+    const device uint* rq = Wd_exp_q + erow * 48 + g * 3;
+    uint w0 = rq[0], w1 = rq[1], ws = rq[2];
+    half s  = Wd_exp_s[erow * 16 + g];
+
+    if ((mask & (mask - 1u)) == 0u) {
+        uint b = ctz(mask);
+        float d = dot_group_lm3(w0, w1, ws, mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8, s);
+        float dot_e = reduce16(d);
+        if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        return;
+    }
+    #pragma unroll
+    for (uint b = 0; b < B_CONST; ++b) {
+        if (mask & (1u << b)) {
+            float d = dot_group_lm3(w0, w1, ws, mid_in + ((ulong)slot * MAX_B + b) * 128 + g * 8, s);
+            float dot_e = reduce16(d);
+            if (g == 0) down_part[((ulong)slot * MAX_B + b) * 2048 + row] = dot_e;
+        }
     }
 }

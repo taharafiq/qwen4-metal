@@ -272,9 +272,115 @@ static inline void dequantize_row(const void* src, uint32_t type, float* dst, in
 //   Total:   0.5625 B/elem (128B coalesced across 8 threads!).
 // ---------------------------------------------------------------------------
 enum PackFormat : uint32_t {
-    PACK_Q8A = 0,
-    PACK_Q4A = 1,
+    PACK_Q8A     = 0,
+    PACK_Q4A     = 1,
+    PACK_WHT_LM2 = 2, // WHT32 + 2-bit Gaussian Lloyd-Max (8B q + 2B half scale = 0.3125 B/elem, -50% vs Q4_1!)
+    PACK_WHT_LM3 = 3, // WHT32 + 3-bit Gaussian Lloyd-Max (12B q + 2B half scale = 0.4375 B/elem, -30% vs Q4_1!)
 };
+
+static constexpr float LM2_CB[4]  = { -1.5104f, -0.4528f, 0.4528f, 1.5104f };
+static constexpr float LM3_MAG[4] = {  0.2451f,  0.7560f, 1.3439f, 2.1519f };
+
+static inline void wht32_cpu(float* x) {
+    for (int step = 1; step < 32; step <<= 1) {
+        for (int i = 0; i < 32; i += step * 2) {
+            for (int j = 0; j < step; ++j) {
+                float a = x[i + j], b = x[i + j + step];
+                x[i + j]        = a + b;
+                x[i + j + step] = a - b;
+            }
+        }
+    }
+    const float inv = 0.17677669529663688f; // 1 / sqrt(32)
+    for (int i = 0; i < 32; ++i) x[i] *= inv;
+}
+
+static inline void quantize_row_wht_lm2(const float* src, uint8_t* q_dst, uint16_t* s_dst, int64_t k) {
+    const int64_t ng = k / 32;
+    float x[32];
+    uint8_t idx[32];
+    for (int64_t g = 0; g < ng; ++g) {
+        std::memcpy(x, src + g * 32, 32 * sizeof(float));
+        wht32_cpu(x);
+        float sum2 = 0.0f;
+        for (int i = 0; i < 32; ++i) sum2 += x[i] * x[i];
+        float sig = std::sqrt(sum2 * (1.0f / 32.0f));
+        if (sig < 1e-12f) {
+            s_dst[g] = 0;
+            std::memset(q_dst + g * 8, 0, 8);
+            continue;
+        }
+        for (int it = 0; it < 3; ++it) {
+            float th = 0.9816f * sig;
+            float num = 0.0f, den = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                float v = x[i];
+                uint8_t c = (v >= 0.0f) ? ((v >= th) ? 3u : 2u) : ((-v >= th) ? 0u : 1u);
+                idx[i] = c;
+                float cv = LM2_CB[c];
+                num += v * cv;
+                den += cv * cv;
+            }
+            if (den > 1e-12f) sig = num / den;
+        }
+        s_dst[g] = fp32_to_fp16(sig);
+        uint8_t* q = q_dst + g * 8;
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* id = idx + h * 16;
+            uint8_t* qw = q + h * 4;
+            for (int b = 0; b < 4; ++b) {
+                qw[b] = (uint8_t)((id[b] & 3u) | ((id[4 + b] & 3u) << 2) |
+                                  ((id[8 + b] & 3u) << 4) | ((id[12 + b] & 3u) << 6));
+            }
+        }
+    }
+}
+
+static inline void quantize_row_wht_lm3(const float* src, uint8_t* q_dst, uint16_t* s_dst, int64_t k) {
+    const int64_t ng = k / 32;
+    float x[32];
+    uint8_t mag[32];
+    uint32_t sgn_bits = 0;
+    for (int64_t g = 0; g < ng; ++g) {
+        std::memcpy(x, src + g * 32, 32 * sizeof(float));
+        wht32_cpu(x);
+        float sum2 = 0.0f;
+        for (int i = 0; i < 32; ++i) sum2 += x[i] * x[i];
+        float sig = std::sqrt(sum2 * (1.0f / 32.0f));
+        if (sig < 1e-12f) {
+            s_dst[g] = 0;
+            std::memset(q_dst + g * 12, 0, 12);
+            continue;
+        }
+        for (int it = 0; it < 3; ++it) {
+            float t01 = 0.50055f * sig, t12 = 1.04995f * sig, t23 = 1.74790f * sig;
+            float num = 0.0f, den = 0.0f;
+            sgn_bits = 0u;
+            for (int i = 0; i < 32; ++i) {
+                float v = x[i];
+                float av = std::fabs(v);
+                uint8_t m = (av < t12) ? ((av < t01) ? 0u : 1u) : ((av < t23) ? 2u : 3u);
+                mag[i] = m;
+                if (v < 0.0f) sgn_bits |= (1u << i);
+                float cv = (v < 0.0f) ? -LM3_MAG[m] : LM3_MAG[m];
+                num += v * cv;
+                den += cv * cv;
+            }
+            if (den > 1e-12f) sig = num / den;
+        }
+        s_dst[g] = fp32_to_fp16(sig);
+        uint8_t* q = q_dst + g * 12;
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* id = mag + h * 16;
+            uint8_t* qw = q + h * 4;
+            for (int b = 0; b < 4; ++b) {
+                qw[b] = (uint8_t)((id[b] & 3u) | ((id[4 + b] & 3u) << 2) |
+                                  ((id[8 + b] & 3u) << 4) | ((id[12 + b] & 3u) << 6));
+            }
+        }
+        std::memcpy(q + 8, &sgn_bits, 4);
+    }
+}
 
 static inline void quantize_row_q8a(const float* src, int8_t* q_dst, uint16_t* s_dst, int64_t k) {
     const int64_t ng = k / 32;
@@ -411,8 +517,13 @@ static inline void repack_tensor_mt(
     const size_t bs = ggml_type_block_size(t.type);
     const size_t tb = ggml_type_byte_size(t.type);
     const size_t src_row_bytes = ((size_t)K / bs) * tb;
-    const size_t q_row_bytes = (fmt == PACK_Q8A) ? (size_t)K : (size_t)(K / 2);
-    const size_t s_row_elems = (fmt == PACK_Q8A) ? (size_t)(K / 32) : (size_t)(2 * (K / 32));
+    const size_t q_row_bytes =
+        (fmt == PACK_Q8A)     ? (size_t)K :
+        (fmt == PACK_Q4A)     ? (size_t)(K / 2) :
+        (fmt == PACK_WHT_LM2) ? (size_t)(K / 4) :
+                                (size_t)((K / 32) * 12);
+    const size_t s_row_elems =
+        (fmt == PACK_Q4A) ? (size_t)(2 * (K / 32)) : (size_t)(K / 32);
     const uint8_t* src_base = (const uint8_t*)src_data;
 
     if (n_threads <= 0) {
@@ -435,8 +546,12 @@ static inline void repack_tensor_mt(
                 dequantize_row(src_row, t.type, tmp.data(), K);
                 if (fmt == PACK_Q8A) {
                     quantize_row_q8a(tmp.data(), (int8_t*)q_row, s_row, K);
-                } else {
+                } else if (fmt == PACK_Q4A) {
                     quantize_row_q4a(tmp.data(), q_row, s_row, K);
+                } else if (fmt == PACK_WHT_LM2) {
+                    quantize_row_wht_lm2(tmp.data(), q_row, s_row, K);
+                } else {
+                    quantize_row_wht_lm3(tmp.data(), q_row, s_row, K);
                 }
             }
         }

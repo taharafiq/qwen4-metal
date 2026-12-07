@@ -36,9 +36,12 @@ static inline size_t align_up(size_t x, size_t a) {
 }
 
 enum QuantMode : uint32_t {
-    QUANT_Q8A     = 0, // All linear weights Q8A (lossless Q8_0 reference)
-    QUANT_Q4A_LM8 = 1, // Backbone Q4A, LM head Q8A
-    QUANT_Q4A     = 2, // All linear weights including LM head Q4A
+    QUANT_Q8A        = 0, // All linear weights Q8A (lossless Q8_0 reference)
+    QUANT_Q4A_LM8    = 1, // Backbone Q4_1, LM head Q8A
+    QUANT_Q4A        = 2, // All linear weights including LM head Q4_1
+    QUANT_Q4A_MOELM2 = 3, // Dense+Shared+MTP Q4_1, Routed MoE WHT32-LM2 (0.3125 B/elem, -50%!)
+    QUANT_Q4A_MOEMIX = 4, // Dense+Shared+MTP Q4_1, Routed gate+up WHT32-LM2, down WHT32-LM3 (0.4375 B/elem)
+    QUANT_Q4A_MOELM3 = 5, // Dense+Shared+MTP Q4_1, Routed MoE WHT32-LM3 (0.4375 B/elem, -30%, 15.6dB!)
 };
 
 struct BufSlice {
@@ -176,11 +179,14 @@ struct RegionBuilder {
 };
 
 static size_t packed_q_bytes(uint64_t N, uint64_t K, PackFormat fmt) {
-    return (fmt == PACK_Q8A) ? (size_t)(N * K) : (size_t)(N * (K / 2));
+    if (fmt == PACK_Q8A)     return (size_t)(N * K);
+    if (fmt == PACK_Q4A)     return (size_t)(N * (K / 2));
+    if (fmt == PACK_WHT_LM2) return (size_t)(N * (K / 4));
+    return (size_t)(N * (K / 32) * 12); // PACK_WHT_LM3
 }
 
 static size_t packed_s_bytes(uint64_t N, uint64_t K, PackFormat fmt) {
-    size_t per_g = (fmt == PACK_Q8A) ? sizeof(uint16_t) : (2 * sizeof(uint16_t));
+    size_t per_g = (fmt == PACK_Q4A) ? (2 * sizeof(uint16_t)) : sizeof(uint16_t);
     return (size_t)(N * (K / 32) * per_g);
 }
 
@@ -217,12 +223,31 @@ static BufSlice plan_mat(RegionBuilder& rb, uint32_t N, uint32_t K, PackFormat f
     return s;
 }
 
+static const char* quant_mode_name(QuantMode qm) {
+    switch (qm) {
+        case QUANT_Q8A:        return "q8a";
+        case QUANT_Q4A_LM8:    return "q4a_lm8";
+        case QUANT_Q4A:        return "q4a";
+        case QUANT_Q4A_MOELM2: return "q4a_moelm2";
+        case QUANT_Q4A_MOEMIX: return "q4a_moemix";
+        case QUANT_Q4A_MOELM3: return "q4a_moelm3";
+        default:               return "q4a_lm8";
+    }
+}
+
+static QuantMode parse_quant_mode(const std::string& qs) {
+    if (qs == "q8a")        return QUANT_Q8A;
+    if (qs == "q4a")        return QUANT_Q4A;
+    if (qs == "q4a_moelm2") return QUANT_Q4A_MOELM2;
+    if (qs == "q4a_moemix") return QUANT_Q4A_MOEMIX;
+    if (qs == "q4a_moelm3") return QUANT_Q4A_MOELM3;
+    return QUANT_Q4A_LM8;
+}
+
 static std::string default_cache_path(const std::string& gguf_path, QuantMode qmode) {
-    const char* qstr = (qmode == QUANT_Q8A) ? "q8a" : (qmode == QUANT_Q4A_LM8 ? "q4a_lm8" : "q4a");
-    // Place in ./models/ relative to CWD (or /tmp if not writable)
     std::string dir = "models";
     mkdir(dir.c_str(), 0755);
-    return dir + "/qwen4_35b_" + qstr + ".q4pack";
+    return dir + "/qwen4_35b_" + quant_mode_name(qmode) + ".q4pack";
 }
 
 static void build_pack_cache(
@@ -232,11 +257,15 @@ static void build_pack_cache(
     auto t0 = std::chrono::steady_clock::now();
     const PackFormat bb_fmt = (qmode == QUANT_Q8A) ? PACK_Q8A : PACK_Q4A;
     const PackFormat lm_fmt = (qmode == QUANT_Q4A) ? PACK_Q4A : PACK_Q8A;
+    const PackFormat moe_gu_fmt =
+        (qmode == QUANT_Q4A_MOELM2 || qmode == QUANT_Q4A_MOEMIX) ? PACK_WHT_LM2 :
+        (qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : bb_fmt;
+    const PackFormat moe_dn_fmt =
+        (qmode == QUANT_Q4A_MOELM2) ? PACK_WHT_LM2 :
+        (qmode == QUANT_Q4A_MOEMIX || qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : bb_fmt;
 
-    fprintf(stderr, "[pack] Building %s (backbone=%s, lm_head=%s)...\n",
-            cache_path.c_str(),
-            bb_fmt == PACK_Q8A ? "Q8A" : "Q4A",
-            lm_fmt == PACK_Q8A ? "Q8A" : "Q4A");
+    fprintf(stderr, "[pack] Building %s (mode=%s, moe_gu=%u, moe_dn=%u)...\n",
+            cache_path.c_str(), quant_mode_name(qmode), (unsigned)moe_gu_fmt, (unsigned)moe_dn_fmt);
 
     PackHeader hdr{};
     hdr.magic      = Q4PACK_MAGIC;
@@ -300,9 +329,9 @@ static void build_pack_cache(
 
         // Routed experts split across regions 2..5 (10 layers per region)
         RegionBuilder& mrb = rb[2 + (il / 10)];
-        L.ffn_gate_exps = plan_mat(mrb, 256 * 512, 2048, bb_fmt);
-        L.ffn_up_exps   = plan_mat(mrb, 256 * 512, 2048, bb_fmt);
-        L.ffn_down_exps = plan_mat(mrb, 256 * 2048, 512, bb_fmt);
+        L.ffn_gate_exps = plan_mat(mrb, 256 * 512, 2048, moe_gu_fmt);
+        L.ffn_up_exps   = plan_mat(mrb, 256 * 512, 2048, moe_gu_fmt);
+        L.ffn_down_exps = plan_mat(mrb, 256 * 2048, 512, moe_dn_fmt);
     }
 
     // Final HC head mix & LM head (+ 1-bit shortlist in region 1!)
@@ -639,8 +668,14 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_moe_router_logits_b[9] = {};
     id<MTLComputePipelineState> pso_moe_router_topk_dedup_b = nil;
     id<MTLComputePipelineState> pso_moe_gate_up_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_gate_up_lm2_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_gate_up_lm3_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_2d_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_down_2d_lm2_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_down_2d_lm3_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_reduce_hc_b = nil;
+    id<MTLComputePipelineState> pso_wht32_vec2048_b = nil;
+    id<MTLComputePipelineState> pso_wht32_moe_mid_b[9] = {};
     id<MTLComputePipelineState> pso_lm_1bit_b_s1[9] = {};
     id<MTLComputePipelineState> pso_lm_verify_b = nil;
     id<MTLComputePipelineState> pso_lm_am1024_b = nil;
@@ -683,6 +718,7 @@ struct Qwen4Engine {
     id<MTLBuffer> buf_xn_b       = nil;  // [8, 8192] F32
     id<MTLBuffer> buf_lo_inj_b   = nil;  // [8, 260] F32
     id<MTLBuffer> buf_mixed_b    = nil;  // [8, 2048] F32
+    id<MTLBuffer> buf_mixed_wht_b = nil; // [8, 2048] F32 (WHT32-rotated for LM2/LM3 MoE)
     id<MTLBuffer> buf_qkvz_ba_b  = nil;  // [8, 12352] F32
     id<MTLBuffer> buf_qkv_conv_b = nil;  // [8, 8192] F32
     id<MTLBuffer> buf_attn_out_b = nil;  // [8, 4096] F32
@@ -908,6 +944,7 @@ struct Qwen4Engine {
         pso_qsa_attn_b        = make_pso("qsa_flash_attn_batch_kernel");
         pso_moe_router_topk_dedup_b = make_pso("moe_router_topk_dedup_batch_kernel");
         pso_moe_down_reduce_hc_b    = make_pso("moe_down_reduce_hc_batch_kernel");
+        pso_wht32_vec2048_b         = make_pso("wht32_vec2048_batch_kernel");
         pso_lm_verify_b       = make_pso("lm_shortlist_verify_batch_q8a_kernel");
         pso_lm_am1024_b       = make_pso("lm_shortlist_argmax1024_batch_kernel");
         for (uint32_t b = 1; b <= MAX_B; ++b) {
@@ -917,7 +954,12 @@ struct Qwen4Engine {
             pso_gemv_hc_combine_b[b]   = make_pso_b("gemv_q4a_hc_combine_batch", b);
             pso_moe_router_logits_b[b] = make_pso_b("moe_router_logits_batch_kernel", b);
             pso_moe_gate_up_b[b]       = make_pso_b("moe_gate_up_dedup_batch_q4a", b);
+            pso_moe_gate_up_lm2_b[b]   = make_pso_b("moe_gate_up_dedup_batch_lm2", b);
+            pso_moe_gate_up_lm3_b[b]   = make_pso_b("moe_gate_up_dedup_batch_lm3", b);
             pso_moe_down_2d_b[b]       = make_pso_b("moe_down_dedup_2d_batch_q4a", b);
+            pso_moe_down_2d_lm2_b[b]   = make_pso_b("moe_down_dedup_2d_batch_lm2", b);
+            pso_moe_down_2d_lm3_b[b]   = make_pso_b("moe_down_dedup_2d_batch_lm3", b);
+            pso_wht32_moe_mid_b[b]     = make_pso_b("wht32_moe_mid_batch_kernel", b);
             pso_lm_1bit_b_s1[b]        = make_pso_b("lm_shortlist_1bit_batch_s1_kernel", b);
         }
 
@@ -958,7 +1000,8 @@ struct Qwen4Engine {
         buf_res_hc_b   = mkbuf(MAX_B * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
         buf_xn_b       = mkbuf(MAX_B * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
         buf_lo_inj_b   = mkbuf(MAX_B * 260 * sizeof(float), MTLResourceStorageModePrivate);
-        buf_mixed_b    = mkbuf(MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
+        buf_mixed_b     = mkbuf(MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
+        buf_mixed_wht_b = mkbuf(MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
         buf_qkvz_ba_b  = mkbuf(MAX_B * 12352 * sizeof(float), MTLResourceStorageModePrivate);
         buf_qkv_conv_b = mkbuf(MAX_B * 8192 * sizeof(float), MTLResourceStorageModePrivate);
         buf_attn_out_b = mkbuf(MAX_B * 4096 * sizeof(float), MTLResourceStorageModePrivate);
@@ -981,7 +1024,7 @@ struct Qwen4Engine {
         buf_ple_conv_snaps = mkbuf(MAX_B * 9 * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
         for (uint32_t i = 0; i < N_RECR; ++i) {
             buf_dn_conv_snaps[i] = mkbuf(MAX_B * 3 * 8192 * sizeof(float), MTLResourceStorageModePrivate);
-            buf_dn_ssm_work[i]   = mkbuf(32 * 128 * 128 * sizeof(float));
+            buf_dn_ssm_work[i]   = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
             buf_dn_replay[i]     = mkbuf(MAX_B * 6208 * sizeof(float), MTLResourceStorageModePrivate);
         }
         buf_last_h      = mkbuf(HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
@@ -1010,7 +1053,7 @@ struct Qwen4Engine {
         buf_ple_conv_hist = mkbuf(9 * HC_DIM * sizeof(float));
         for (uint32_t i = 0; i < N_RECR; ++i) {
             buf_dn_conv_hist[i] = mkbuf(3 * 8192 * sizeof(float));
-            buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(float));
+            buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
         }
         for (uint32_t i = 0; i < N_QSA; ++i) {
             buf_qsa_k_cache[i] = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
@@ -1022,7 +1065,7 @@ struct Qwen4Engine {
         reset();
         fprintf(stderr, "[qwen4-metal4] Ready on %s (quant=%s, max_seq=%u, packed=%.2f GB)\n",
                 [[device name] UTF8String],
-                qmode == QUANT_Q8A ? "q8a" : (qmode == QUANT_Q4A_LM8 ? "q4a_lm8" : "q4a"),
+                quant_mode_name(qmode),
                 max_seq, (double)pack_size / 1e9);
     }
 
@@ -1879,24 +1922,59 @@ struct Qwen4Engine {
                 [enc setBytes:&k_eff length:sizeof(uint32_t) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_gate_up_b[B]];
-                [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
-                [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
-                [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
-                [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.s_off atIndex:3];
-                [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.q_off atIndex:4];
-                [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.s_off atIndex:5];
-                [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.q_off atIndex:6];
-                [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.s_off atIndex:7];
-                [enc setBuffer:buf_mixed_b offset:0 atIndex:8];
-                [enc setBuffer:buf_uniq_ids offset:0 atIndex:9];
-                [enc setBuffer:buf_uniq_masks offset:0 atIndex:10];
-                [enc setBuffer:buf_n_uniq offset:0 atIndex:11];
-                [enc setBuffer:buf_moe_mid_b offset:0 atIndex:12];
-                [enc setBytes:&max_slots length:sizeof(uint32_t) atIndex:13];
-                [enc dispatchThreadgroups:MTLSizeMake(128, max_slots + 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (L.ffn_gate_exps.fmt == PACK_WHT_LM2 || L.ffn_gate_exps.fmt == PACK_WHT_LM3) {
+                    [enc setComputePipelineState:pso_wht32_vec2048_b];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:0];
+                    [enc setBuffer:buf_mixed_wht_b offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_down_2d_b[B]];
+                    [enc setComputePipelineState:(L.ffn_gate_exps.fmt == PACK_WHT_LM2 ? pso_moe_gate_up_lm2_b[B] : pso_moe_gate_up_lm3_b[B])];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
+                    [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
+                    [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.s_off atIndex:3];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.q_off atIndex:4];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.s_off atIndex:5];
+                    [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.q_off atIndex:6];
+                    [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.s_off atIndex:7];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:8];
+                    [enc setBuffer:buf_mixed_wht_b offset:0 atIndex:9];
+                    [enc setBuffer:buf_uniq_ids offset:0 atIndex:10];
+                    [enc setBuffer:buf_uniq_masks offset:0 atIndex:11];
+                    [enc setBuffer:buf_n_uniq offset:0 atIndex:12];
+                    [enc setBuffer:buf_moe_mid_b offset:0 atIndex:13];
+                    [enc setBytes:&max_slots length:sizeof(uint32_t) atIndex:14];
+                    [enc dispatchThreadgroups:MTLSizeMake(128, max_slots + 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_moe_gate_up_b[B]];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
+                    [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
+                    [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.s_off atIndex:3];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.q_off atIndex:4];
+                    [enc setBuffer:weight_bufs[L.ffn_gate_shexp.buf_idx] offset:L.ffn_gate_shexp.s_off atIndex:5];
+                    [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.q_off atIndex:6];
+                    [enc setBuffer:weight_bufs[L.ffn_up_shexp.buf_idx]   offset:L.ffn_up_shexp.s_off atIndex:7];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:8];
+                    [enc setBuffer:buf_uniq_ids offset:0 atIndex:9];
+                    [enc setBuffer:buf_uniq_masks offset:0 atIndex:10];
+                    [enc setBuffer:buf_n_uniq offset:0 atIndex:11];
+                    [enc setBuffer:buf_moe_mid_b offset:0 atIndex:12];
+                    [enc setBytes:&max_slots length:sizeof(uint32_t) atIndex:13];
+                    [enc dispatchThreadgroups:MTLSizeMake(128, max_slots + 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+
+                if (L.ffn_down_exps.fmt == PACK_WHT_LM2 || L.ffn_down_exps.fmt == PACK_WHT_LM3) {
+                    [enc setComputePipelineState:pso_wht32_moe_mid_b[B]];
+                    [enc setBuffer:buf_moe_mid_b offset:0 atIndex:0];
+                    [enc setBuffer:buf_uniq_masks offset:0 atIndex:1];
+                    [enc setBuffer:buf_n_uniq offset:0 atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(4, max_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:(L.ffn_down_exps.fmt == PACK_WHT_LM2 ? pso_moe_down_2d_lm2_b[B] : pso_moe_down_2d_lm3_b[B])];
+                } else {
+                    [enc setComputePipelineState:pso_moe_down_2d_b[B]];
+                }
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.q_off atIndex:0];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.s_off atIndex:1];
                 [enc setBuffer:weight_bufs[L.ffn_down_shexp.buf_idx] offset:L.ffn_down_shexp.q_off atIndex:2];
@@ -2044,33 +2122,49 @@ struct Qwen4Engine {
         return last_pred;
     }
 
-    // Zero-cost Suffix N-gram Extension (0.002 ms CPU): extends MTP draft when recent 3-gram matches history!
+    // Zero-cost Multi-Length Suffix N-gram Extension (0.003 ms CPU):
+    // Checks 4-gram match first (up to +5 toks -> B=8!), then 3-gram (+3 toks -> B=6!).
     uint32_t extend_draft_ngram(int32_t* cand, uint32_t cur_n_draft, uint32_t max_total_draft) const {
         if (!ngram_enabled || cur_n_draft >= max_total_draft) return cur_n_draft;
         const size_t H = tok_history.size();
         if (H < 6) return cur_n_draft;
-        // Build recent window: tail of tok_history + cand[0..cur_n_draft]
         const uint32_t clen = cur_n_draft + 1;
-        // Look for 3-gram match of the last 3 tokens of cand (or tok_history tail + cand)
-        int32_t key[3];
-        if (clen >= 3) {
-            key[0] = cand[clen - 3]; key[1] = cand[clen - 2]; key[2] = cand[clen - 1];
-        } else if (clen == 2) {
-            key[0] = tok_history[H - 1]; key[1] = cand[0]; key[2] = cand[1];
-        } else {
-            key[0] = tok_history[H - 2]; key[1] = tok_history[H - 1]; key[2] = cand[0];
-        }
-        // Search backwards in tok_history (most recent match wins!)
-        size_t limit = (H > 4096) ? (H - 4096) : 0;
-        for (size_t p = H - 3; p > limit; --p) {
-            if (tok_history[p - 1] == key[0] && tok_history[p] == key[1] && tok_history[p + 1] == key[2]) {
-                uint32_t added = 0;
-                size_t src = p + 2;
-                while (cur_n_draft + added < max_total_draft && src < H) {
-                    cand[cur_n_draft + 1 + added] = tok_history[src++];
-                    added++;
+        auto get_tail = [&](int idx_from_end) -> int32_t {
+            // idx_from_end = 0 is cand[clen-1], 1 is cand[clen-2], etc.
+            if (idx_from_end < (int)clen) return cand[clen - 1 - idx_from_end];
+            size_t h_off = (size_t)(idx_from_end - (int)clen);
+            return (h_off < H) ? tok_history[H - 1 - h_off] : -1;
+        };
+        size_t limit = (H > 8192) ? (H - 8192) : 0;
+        // Try 4-gram first (very high precision -> extend up to MAX_B-1 = 7!)
+        {
+            int32_t k0 = get_tail(3), k1 = get_tail(2), k2 = get_tail(1), k3 = get_tail(0);
+            for (size_t p = H - 1; p >= limit + 4; --p) {
+                if (tok_history[p - 3] == k0 && tok_history[p - 2] == k1 &&
+                    tok_history[p - 1] == k2 && tok_history[p] == k3) {
+                    uint32_t added = 0;
+                    size_t src = p + 1;
+                    while (cur_n_draft + added < MAX_B - 1 && src < H) {
+                        cand[cur_n_draft + 1 + added] = tok_history[src++];
+                        added++;
+                    }
+                    if (added > 0) return cur_n_draft + added;
                 }
-                return cur_n_draft + added;
+            }
+        }
+        // Fallback: 3-gram match -> extend up to max_total_draft (B=6)
+        {
+            int32_t k0 = get_tail(2), k1 = get_tail(1), k2 = get_tail(0);
+            for (size_t p = H - 1; p >= limit + 3; --p) {
+                if (tok_history[p - 2] == k0 && tok_history[p - 1] == k1 && tok_history[p] == k2) {
+                    uint32_t added = 0;
+                    size_t src = p + 1;
+                    while (cur_n_draft + added < max_total_draft && src < H) {
+                        cand[cur_n_draft + 1 + added] = tok_history[src++];
+                        added++;
+                    }
+                    return cur_n_draft + added;
+                }
             }
         }
         return cur_n_draft;
@@ -2726,13 +2820,7 @@ extern "C" {
 
 void* qwen4_create(const char* gguf_path, const char* quant_str, uint32_t max_seq, const char* metal_path) {
     try {
-        QuantMode qm = QUANT_Q4A_LM8;
-        if (quant_str) {
-            std::string qs(quant_str);
-            if (qs == "q8a") qm = QUANT_Q8A;
-            else if (qs == "q4a") qm = QUANT_Q4A;
-            else qm = QUANT_Q4A_LM8;
-        }
+        QuantMode qm = quant_str ? parse_quant_mode(quant_str) : QUANT_Q4A_LM8;
         auto* eng = new Qwen4Engine();
         eng->init(gguf_path, qm, max_seq, metal_path ? metal_path : "engine/qwen4_kernels.metal");
         return eng;
@@ -2823,9 +2911,7 @@ int main(int argc, char** argv) {
         else if (a == "--ngram")                 use_ngram = true;
     }
 
-    QuantMode qm = QUANT_Q8A;
-    if (quant_str == "q4a_lm8") qm = QUANT_Q4A_LM8;
-    else if (quant_str == "q4a") qm = QUANT_Q4A;
+    QuantMode qm = parse_quant_mode(quant_str);
 
     std::vector<int32_t> prompt;
     {

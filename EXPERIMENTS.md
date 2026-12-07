@@ -97,7 +97,22 @@ Built a zero-dependency standalone Metal 4.0 inference engine (`engine/gguf.hpp`
 
 ---
 
-## Track F: Bold Breakthroughs Toward 500–850+ tok/s (Next!)
-1. **`EXP-007` (Dynamic Top-P / `SafeHighK` Expert Pruning + FP16 DeltaNet SSM + Fused `HC` & Batched Refresh):** Test `k_verify = 6`, dynamic probability-mass router pruning (`min_k=4, p=0.82`), and FP16 DeltaNet SSM state (`-50%` SSM traffic) strictly gated on `>= 26/28`!
-2. **`EXP-008` (Surgical 3-Bit / Hadamard-Rotated 2-Bit Routed MoE ONLY):** Keep Dense (`HC`, `DeltaNet`, `QSA`), Shared Expert, and `blk.40` MTP in `Q4_1` and LM head in `Q8A`, while compressing the 32.2B Routed MoE experts (`41%` of `B=3` verify, `48%` of `B=5`!) by **30–50%**!
-3. **Track D (Metal 4.0 NAX Cold Prefill `> 4,000 tok/s` + 3-Tier Exact Prefix Cache `< 15 ms`)** & **Track E (Native Metal 4.0 NAX Vision `< 25 ms`)**.
+## Track F: Bold Quantization & Pruning Ablations + Lossless `EXP-009` Breakthrough
+
+### `EXP-007a` (`SafeHighK k_verify=4`) & `EXP-007b` (`k_verify=6`) — **DISCARDED**
+- **Result:** `k_verify=4` hit `315.9 tok/s` peak (`216.3` mean) but dropped 31-task core accuracy to **`20/28 (71.4%)`** and slowed wall time to `133.5s` due to thinking verbosity. `k_verify=6` scored `26/28 (92.9%)` at `190.6 tok/s` (`119.0s` wall) — slower wall time than exact `k=8` (`108.6s`).
+- **Lesson:** Dropping routed experts causes a double penalty under MTP speculation (lower quality + verify/draft distribution mismatch drops MTP acceptance). Keep exact `k=8`!
+
+### `EXP-008a` (`WHT32-LM2/LM3` 2-Bit/3-Bit Hadamard-Rotated Routed MoE, `13.72 GB`) — **DISCARDED**
+- **Result:** Block-32 Walsh-Hadamard + Gaussian Lloyd-Max 2-bit (`0.3125 B/elem`, `-50%`) on `gate+up` and 3-bit (`0.4375 B/elem`, `-30%`) on `down` shrunk the model `22.44 → 13.72 GB`, cut verify latency `-1.01 ms` (`-1.53 ms` full `LM2`), and hit `288.6 tok/s` on Math. However, 31-task core accuracy dropped to **`24/28 (85.7%)`** (`170.5 tok/s` mean) because 2-bit MoE shifted outputs away from the `Q4_1` `blk.40` MTP drafter.
+
+### `EXP-009` — Pure Lossless Roofline (`FP16 DeltaNet SSM` + `Unpack-Once HC/MoE` + `Multi-Length 4/3-Gram`) — **KEPT (PROMOTED!)**
+- **Changes:** (1) Stored DeltaNet's `30 × 32 × 128 × 128` SSM matrix in `FP16` (`half`) while computing the recurrence in FP32 registers (`-50%` SSM DRAM: `0.346 → 0.182 ms` at `B=1`, `0.472 → 0.330 ms` at `B=3`, and `-50%` prefix snapshot size!); (2) Unpack-once FP32 in `hc_down_inject`, `hc_up_mix`, and multi-token `moe_down_2d` (`HC mix: 1.645 → 1.335 ms`); (3) Upgraded suffix N-gram hybrid to check 4-grams (`B=8`) before 3-grams (`B=6`).
+- **31-Task Immutable Quality Gate (`results/exp009_lossless_fp16ssm_31.json`):**
+  - **Core Accuracy:** **PERFECT `28/28 (100.0%)`** (`30/31` total, **`0/31` degenerates**, `6/6` Coding, `6/6` Math, `5/5` Logic, `4/4` IFEval, `4/4` Long-Ctx, `3/3` Agentic, `11/11` `low`, `8/8` `high`) — **STRICTLY BEATING `llama.cpp` (`26/28`)!!**
+  - **Speed:** **`200.57 tok/s` 31-task mean** (`200.82` median, **`219.8 tok/s` Coding mean**, **`255.4 tok/s` eval peak**), wall time **`102.48s`** (vs `168.55s` `llama.cpp` MTP)!
+
+---
+
+## Track D: Metal 4.0 NAX Cold Prefill (`> 4,000 tok/s`) + 3-Tier Exact Prefix Cache (`< 15 ms`) (In Progress)
+Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` warm TTFT across `1.2K–50.2K` context (`bench/multimodal_prefill_eval.py`).

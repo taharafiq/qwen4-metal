@@ -575,7 +575,8 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--quant", default="q4a_lm8", choices=["q8a", "q4a_lm8", "q4a"])
+    ap.add_argument("--quant", default="q4a_lm8",
+                    choices=["q8a", "q4a_lm8", "q4a", "q4a_moelm2", "q4a_moemix", "q4a_moelm3"])
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--port", type=int, default=8004)
     ap.add_argument("--host", default="127.0.0.1")
