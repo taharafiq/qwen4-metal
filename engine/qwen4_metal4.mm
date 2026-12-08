@@ -718,8 +718,8 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_lm_verify_b = nil;
     id<MTLComputePipelineState> pso_lm_am1024_b = nil;
 
-    // Track D: Metal 4.0 NAX Prefill (PF_MAX_B = 1024) PSOs
-    static constexpr uint32_t PF_MAX_B = 1024;
+    // Track D: Metal 4.0 NAX Prefill (PF_MAX_B = 2048) PSOs
+    static constexpr uint32_t PF_MAX_B = 2048;
     id<MTLComputePipelineState> pso_pf_f32_to_f16       = nil;
     id<MTLComputePipelineState> pso_pf_init_res_hc      = nil;
     id<MTLComputePipelineState> pso_pf_gemm_q4a_nax     = nil;
@@ -731,6 +731,7 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_pf_hc_combine_add   = nil;
     id<MTLComputePipelineState> pso_pf_ple              = nil;
     id<MTLComputePipelineState> pso_pf_dn_conv_l2       = nil;
+    id<MTLComputePipelineState> pso_pf_dn_conv_hist_upd = nil;
     id<MTLComputePipelineState> pso_pf_dn_ssm_fast      = nil;
     id<MTLComputePipelineState> pso_pf_dn_norm_gate_f16 = nil;
     id<MTLComputePipelineState> pso_pf_dn_ssm_f16       = nil;
@@ -818,6 +819,13 @@ struct Qwen4Engine {
     int32_t       prefetched_cur_tok    = -1;
     uint32_t      prefetched_n_draft    = 0;
     int32_t       prefetched_cand[MAX_B] = {};
+    float         prefetched_margin[MAX_B] = {};
+    float         mtp_tau0 = 0.0f;
+    float         mtp_tau1 = 0.0f;
+    float         moe_p_thresh = 1.0f;   // Dynamic top-p MoE routing (1.0 = exact top-8!)
+    uint32_t      moe_k_min    = 4u;
+    mutable std::vector<uint32_t> pld_ht;
+    mutable size_t pld_indexed = 0;
     bool          ngram_enabled         = false;
     id<MTLBuffer> buf_last_h     = nil;            // [8192] F32 (last committed layer-39 res_hc)
 
@@ -1133,6 +1141,7 @@ struct Qwen4Engine {
         pso_pf_hc_combine_add   = make_pso_nax("pf_hc_combine_add_kernel");
         pso_pf_ple              = make_pso_nax("pf_ple_gate_conv_add_kernel");
         pso_pf_dn_conv_l2       = make_pso_nax("pf_dn_conv_l2_kernel");
+        pso_pf_dn_conv_hist_upd = make_pso_nax("pf_dn_conv_hist_update_kernel");
         pso_pf_dn_ssm_fast      = make_pso_nax("pf_dn_ssm_fast_kernel");
         pso_pf_dn_norm_gate_f16 = make_pso_nax("pf_dn_norm_gate_f16_kernel");
         pso_pf_dn_ssm_f16       = make_pso_nax("pf_dn_ssm_norm_gate_f16_kernel");
@@ -1176,7 +1185,7 @@ struct Qwen4Engine {
         buf_logits   = mkbuf(VOCAB * sizeof(float));
         buf_am_val   = mkbuf(256 * sizeof(float), MTLResourceStorageModePrivate);
         buf_am_idx   = mkbuf(256 * sizeof(uint32_t), MTLResourceStorageModePrivate);
-        buf_am_out   = mkbuf(sizeof(uint32_t));
+        buf_am_out   = mkbuf(32 * sizeof(uint32_t));
         buf_cand_ids = mkbuf(1024 * sizeof(uint32_t), MTLResourceStorageModePrivate);
         buf_cand_lg  = mkbuf(1024 * sizeof(float), MTLResourceStorageModePrivate);
 
@@ -1236,13 +1245,13 @@ struct Qwen4Engine {
         buf_pf_qsa_q      = mkbuf(PF_MAX_B * 4096 * sizeof(float), MTLResourceStorageModePrivate);
         buf_pf_qsa_gate   = mkbuf(PF_MAX_B * 4096 * sizeof(float), MTLResourceStorageModePrivate);
         buf_pf_qsa_iq     = mkbuf(PF_MAX_B * 512 * sizeof(float), MTLResourceStorageModePrivate);
-        buf_pf_qsa_sc     = mkbuf((size_t)PF_MAX_B * (max_seq / 4) * sizeof(float), MTLResourceStorageModePrivate);
+        buf_pf_qsa_sc     = mkbuf((size_t)1024 * (max_seq / 4) * sizeof(float), MTLResourceStorageModePrivate);
         buf_pf_qsa_sel    = mkbuf(PF_MAX_B * 512 * sizeof(uint32_t), MTLResourceStorageModePrivate);
         buf_pf_proj_y     = mkbuf(PF_MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
         buf_pf_r_logits   = mkbuf(PF_MAX_B * 257 * sizeof(float), MTLResourceStorageModePrivate);
         buf_pf_top_ids    = mkbuf(PF_MAX_B * 8 * sizeof(uint32_t), MTLResourceStorageModePrivate);
         buf_pf_top_wts    = mkbuf(PF_MAX_B * 9 * sizeof(float), MTLResourceStorageModePrivate);
-        buf_pf_moe_grp    = mkbuf(65536, MTLResourceStorageModePrivate);
+        buf_pf_moe_grp    = mkbuf(131072, MTLResourceStorageModePrivate);
         buf_pf_moe_x_pack = mkbuf((size_t)PF_MAX_B * 8 * D * sizeof(uint16_t), MTLResourceStorageModePrivate);
         buf_pf_moe_h_pack = mkbuf((size_t)PF_MAX_B * 8 * 512 * sizeof(uint16_t), MTLResourceStorageModePrivate);
         buf_pf_moe_y_pack = mkbuf((size_t)PF_MAX_B * 8 * D * sizeof(float), MTLResourceStorageModePrivate);
@@ -1251,7 +1260,7 @@ struct Qwen4Engine {
         buf_pf_sh_h       = mkbuf(PF_MAX_B * 512 * sizeof(uint16_t), MTLResourceStorageModePrivate);
         buf_pf_mtp_eh_cat = mkbuf((size_t)PF_MAX_B * 4 * 4096 * sizeof(uint16_t), MTLResourceStorageModePrivate);
         buf_pf_mtp_res    = mkbuf(PF_MAX_B * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
-        buf_draft_toks  = mkbuf(16 * sizeof(uint32_t));
+        buf_draft_toks  = mkbuf(32 * sizeof(uint32_t));
         {
             uintptr_t ptr_u = (uintptr_t)tok_embd_ptr;
             size_t ps = (size_t)getpagesize();
@@ -1303,6 +1312,8 @@ struct Qwen4Engine {
         have_prefetched_draft = false;
         prefetched_cur_tok = -1;
         prefetched_n_draft = 0;
+        pld_indexed = 0;
+        if (!pld_ht.empty()) std::fill(pld_ht.begin(), pld_ht.end(), 0u);
         spec_rounds = spec_drafted = spec_accepted = spec_emitted = 0;
         std::memset(spec_depth_acc, 0, sizeof(spec_depth_acc));
         spec_ms_draft = spec_ms_verify = spec_ms_commit = spec_ms_refresh = 0;
@@ -1904,6 +1915,8 @@ struct Qwen4Engine {
             [enc setBuffer:buf_n_uniq offset:0 atIndex:5];
             [enc setBytes:&B1 length:sizeof(uint32_t) atIndex:6];
             [enc setBytes:&k_draft length:sizeof(uint32_t) atIndex:7];
+            [enc setBytes:&moe_p_thresh length:sizeof(float) atIndex:8];
+            [enc setBytes:&moe_k_min length:sizeof(uint32_t) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:pso_moe_gate_up_b[1]];
@@ -2178,6 +2191,8 @@ struct Qwen4Engine {
                 [enc setBuffer:buf_n_uniq offset:0 atIndex:5];
                 [enc setBytes:&B length:sizeof(uint32_t) atIndex:6];
                 [enc setBytes:&k_eff length:sizeof(uint32_t) atIndex:7];
+                [enc setBytes:&moe_p_thresh length:sizeof(float) atIndex:8];
+                [enc setBytes:&moe_k_min length:sizeof(uint32_t) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 if (L.ffn_gate_exps.fmt == PACK_WHT_LM2 || L.ffn_gate_exps.fmt == PACK_WHT_LM3) {
@@ -2403,6 +2418,8 @@ struct Qwen4Engine {
         have_prefetched_draft = false;
         prefetched_cur_tok = -1;
         prefetched_n_draft = 0;
+        pld_indexed = 0;
+        if (!pld_ht.empty()) std::fill(pld_ht.begin(), pld_ht.end(), 0u);
 
         size_t ple_sz = 9 * HC_DIM * sizeof(float);
         std::memcpy([buf_ple_conv_hist contents], ck.ple_conv.data(), ple_sz);
@@ -2457,7 +2474,7 @@ struct Qwen4Engine {
         [enc dispatchThreadgroups:MTLSizeMake((n_down + 255) / 256, B, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        // FUSED NAX HC Up + Sigmoid Gate + 4-Stream Mean (eliminates buf_pf_hc_gates DRAM roundtrip!)
+        // FUSED NAX HC Up + Sigmoid Gate + 4-Stream Mean (lossless FP32 xn!)
         [enc setComputePipelineState:pso_pf_hc_up_q4a_nax];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.q_off atIndex:0];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.s_off atIndex:1];
@@ -2653,6 +2670,12 @@ struct Qwen4Engine {
                     [enc setBuffer:buf_dn_conv_hist[ri] offset:0 atIndex:2];
                     [enc setBuffer:buf_pf_qkv_conv      offset:0 atIndex:3];
                     [enc setBytes:&B length:sizeof(uint32_t) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(64, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_pf_dn_conv_hist_upd];
+                    [enc setBuffer:buf_pf_qkvz_ba       offset:0 atIndex:0];
+                    [enc setBuffer:buf_dn_conv_hist[ri] offset:0 atIndex:1];
+                    [enc setBytes:&B length:sizeof(uint32_t) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_pf_dn_ssm_fast];
@@ -2728,7 +2751,7 @@ struct Qwen4Engine {
                     [enc setBuffer:buf_pf_qsa_sel     offset:0 atIndex:4];
                     [enc setBuffer:buf_pf_attn_h      offset:0 atIndex:5];
                     [enc setBytes:&qsa_p length:sizeof(PFQSAParams) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     encode_pf_gemm_q4a(enc, L.qsa_out, buf_pf_attn_h, buf_pf_proj_y, B);
                 }
@@ -3038,9 +3061,9 @@ struct Qwen4Engine {
                 break;
             }
 
-            // Adaptive L2-aware chunk size: B=1024 in dense attention (<=2048) for max MoE reuse (2,850+ tok/s),
-            // B=512 in sparse attention (>2048) so QSA indexer & FlashAttn stay 100% L2-resident!
-            uint32_t chunk_cap = (i < 2048) ? PF_MAX_B : 512u;
+            // Adaptive chunk size: B up to 2048 in dense attention (<=2048) for single-chunk 1.2K prefill & max MoE reuse,
+            // B=1024 in sparse attention (>2048) for 2x fewer MoE weight reads across 4.5K-50.2K!
+            uint32_t chunk_cap = (i < 2048) ? std::min<uint32_t>(PF_MAX_B, 2048u - i) : 1024u;
             uint32_t B = std::min<uint32_t>(chunk_cap, rem);
             bool is_final = (i + B == n_tokens);
             bool has_next = !is_final;
@@ -3110,38 +3133,56 @@ struct Qwen4Engine {
         return last_pred;
     }
 
-    // Zero-cost Multi-Length Suffix N-gram Extension (0.003 ms CPU):
-    // Checks 4-gram match first (up to +5 toks -> B=8!), then 3-gram (+3 toks -> B=6!).
+    static inline uint32_t hash4_toks(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = (uint64_t)(uint32_t)a * 0x9E3779B185EBCA87ULL;
+        h ^= (uint64_t)(uint32_t)b * 0xC2B2AE3D27D4EB4FULL;
+        h ^= (uint64_t)(uint32_t)c * 0x165667B19E3779F9ULL;
+        h ^= (uint64_t)(uint32_t)d * 0x85EBCA77C2B2AE63ULL;
+        return (uint32_t)((h ^ (h >> 33)) & 0xFFFFu);
+    }
+
+    // Zero-cost O(1) Full-Context 4-gram Hash PLD + 3-gram Suffix Extension:
+    // Checks O(1) 4-gram hash across the ENTIRE 64K context first (up to B=8!), then 3-gram in last 4K (up to B=6!).
     uint32_t extend_draft_ngram(int32_t* cand, uint32_t cur_n_draft, uint32_t max_total_draft) const {
         if (!ngram_enabled || cur_n_draft >= max_total_draft) return cur_n_draft;
         const size_t H = tok_history.size();
         if (H < 6) return cur_n_draft;
+        if (pld_ht.empty()) pld_ht.assign(65536, 0u);
+        if (pld_indexed > H) {
+            std::fill(pld_ht.begin(), pld_ht.end(), 0u);
+            pld_indexed = 0;
+        }
+        for (size_t p = std::max<size_t>(3, pld_indexed); p < H; ++p) {
+            uint32_t slot = hash4_toks(tok_history[p - 3], tok_history[p - 2], tok_history[p - 1], tok_history[p]);
+            pld_ht[slot] = (uint32_t)p;
+        }
+        pld_indexed = H;
+
         const uint32_t clen = cur_n_draft + 1;
         auto get_tail = [&](int idx_from_end) -> int32_t {
-            // idx_from_end = 0 is cand[clen-1], 1 is cand[clen-2], etc.
             if (idx_from_end < (int)clen) return cand[clen - 1 - idx_from_end];
             size_t h_off = (size_t)(idx_from_end - (int)clen);
             return (h_off < H) ? tok_history[H - 1 - h_off] : -1;
         };
-        size_t limit = (H > 8192) ? (H - 8192) : 0;
-        // Try 4-gram first (very high precision -> extend up to MAX_B-1 = 7!)
+        // 1. O(1) Full-context 4-gram hash lookup (covers entire 64K prompt + output -> up to B=8!)
         {
             int32_t k0 = get_tail(3), k1 = get_tail(2), k2 = get_tail(1), k3 = get_tail(0);
-            for (size_t p = H - 1; p >= limit + 4; --p) {
-                if (tok_history[p - 3] == k0 && tok_history[p - 2] == k1 &&
-                    tok_history[p - 1] == k2 && tok_history[p] == k3) {
-                    uint32_t added = 0;
-                    size_t src = p + 1;
-                    while (cur_n_draft + added < MAX_B - 1 && src < H) {
-                        cand[cur_n_draft + 1 + added] = tok_history[src++];
-                        added++;
-                    }
-                    if (added > 0) return cur_n_draft + added;
+            uint32_t p = pld_ht[hash4_toks(k0, k1, k2, k3)];
+            if (p >= 3 && p + 1 < H &&
+                tok_history[p - 3] == k0 && tok_history[p - 2] == k1 &&
+                tok_history[p - 1] == k2 && tok_history[p] == k3) {
+                uint32_t added = 0;
+                size_t src = (size_t)p + 1;
+                while (cur_n_draft + added < MAX_B - 1 && src < H) {
+                    cand[cur_n_draft + 1 + added] = tok_history[src++];
+                    added++;
                 }
+                if (added > 0) return cur_n_draft + added;
             }
         }
-        // Fallback: 3-gram match -> extend up to max_total_draft (B=6)
+        // 2. Fallback: recent 4K 3-gram scan -> extend up to max_total_draft (B=6)
         {
+            size_t limit = (H > 4096) ? (H - 4096) : 0;
             int32_t k0 = get_tail(2), k1 = get_tail(1), k2 = get_tail(0);
             for (size_t p = H - 1; p >= limit + 3; --p) {
                 if (tok_history[p - 2] == k0 && tok_history[p - 1] == k1 && tok_history[p] == k2) {
@@ -3174,10 +3215,15 @@ struct Qwen4Engine {
 
         // 1. Use prefetched GPU draft from previous round's fused CB (0.000 ms!), or draft on Round 0!
         auto ts0 = std::chrono::steady_clock::now();
+        float cur_margin[MAX_B] = {};
         if (have_prefetched_draft && prefetched_cur_tok == cur_tok && prefetched_n_draft == n_draft) {
-            for (uint32_t d = 1; d <= n_draft; ++d) cand[d] = prefetched_cand[d];
+            for (uint32_t d = 1; d <= n_draft; ++d) {
+                cand[d] = prefetched_cand[d];
+                cur_margin[d] = prefetched_margin[d];
+            }
         } else {
             uint32_t* dt = (uint32_t*)[buf_draft_toks contents];
+            const float* dtf = (const float*)dt;
             dt[0] = (uint32_t)cur_tok;
             uint32_t mtp_p = (pos0 > 0) ? (pos0 - 1) : 0;
             @autoreleasepool {
@@ -3191,12 +3237,23 @@ struct Qwen4Engine {
                 [cb commit];
                 [cb waitUntilCompleted];
             }
-            for (uint32_t d = 1; d <= n_draft; ++d) cand[d] = (int32_t)dt[d];
+            for (uint32_t d = 1; d <= n_draft; ++d) {
+                cand[d] = (int32_t)dt[d];
+                cur_margin[d] = dtf[16 + d];
+            }
         }
         have_prefetched_draft = false;
 
-        // Optional zero-cost Suffix N-gram extension (extends B up to 6 when 3-gram matches!)
-        uint32_t eff_n_draft = extend_draft_ngram(cand, n_draft, std::min<uint32_t>(MAX_B - 1, n_draft + 3));
+        // Confidence-gated adaptive MTP: trim low-confidence d1 to save B=3->B=2 verify latency (100% lossless!)
+        uint32_t base_n_draft = n_draft;
+        if (base_n_draft >= 2 &&
+            ((mtp_tau0 > 0.0f && cur_margin[1] < mtp_tau0) ||
+             (mtp_tau1 > 0.0f && cur_margin[2] < mtp_tau1))) {
+            base_n_draft = 1;
+        }
+
+        // Optional zero-cost Suffix N-gram extension (extends B up to 8 on 4-gram / 6 on 3-gram!)
+        uint32_t eff_n_draft = extend_draft_ngram(cand, base_n_draft, std::min<uint32_t>(MAX_B - 1, base_n_draft + 3));
         const uint32_t B = eff_n_draft + 1;
         auto ts1 = std::chrono::steady_clock::now();
 
@@ -3300,11 +3357,15 @@ struct Qwen4Engine {
         auto ts3 = std::chrono::steady_clock::now();
 
         if (next_pos0 + n_draft < max_seq) {
+            const float* dtf = (const float*)dt;
             have_prefetched_draft = true;
             prefetched_cur_tok = next_cur;
             prefetched_n_draft = n_draft;
             prefetched_cand[0] = next_cur;
-            for (uint32_t d = 1; d <= n_draft; ++d) prefetched_cand[d] = (int32_t)dt[8 + d];
+            for (uint32_t d = 1; d <= n_draft; ++d) {
+                prefetched_cand[d] = (int32_t)dt[8 + d];
+                prefetched_margin[d] = dtf[16 + 8 + d];
+            }
         }
 
         spec_ms_draft   += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
@@ -3519,6 +3580,8 @@ struct Qwen4Engine {
                     [enc setBuffer:buf_n_uniq offset:0 atIndex:5];
                     [enc setBytes:&B length:sizeof(uint32_t) atIndex:6];
                     [enc setBytes:&k_eff length:sizeof(uint32_t) atIndex:7];
+                    [enc setBytes:&moe_p_thresh length:sizeof(float) atIndex:8];
+                    [enc setBytes:&moe_k_min length:sizeof(uint32_t) atIndex:9];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             });
@@ -3906,6 +3969,14 @@ void qwen4_set_ngram(void* handle, int enabled) {
     static_cast<Qwen4Engine*>(handle)->ngram_enabled = (enabled != 0);
 }
 
+void qwen4_set_moe_topp(void* handle, float p_thresh, uint32_t k_min) {
+    if (handle) {
+        auto* e = static_cast<Qwen4Engine*>(handle);
+        e->moe_p_thresh = p_thresh;
+        e->moe_k_min    = std::max<uint32_t>(1u, std::min<uint32_t>(8u, k_min));
+    }
+}
+
 void qwen4_get_spec_stats(void* handle, uint64_t* rounds, uint64_t* drafted, uint64_t* accepted, uint64_t* emitted) {
     auto* eng = static_cast<Qwen4Engine*>(handle);
     if (rounds)   *rounds   = eng->spec_rounds;
@@ -3937,6 +4008,9 @@ int main(int argc, char** argv) {
     bool use_ngram = false;
     bool use_nax   = true;
     int  prefill_len = 0;
+    float tau0 = 0.0f, tau1 = 0.0f;
+    float moe_p = 1.0f;
+    uint32_t moe_kmin = 4u;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -3956,6 +4030,10 @@ int main(int argc, char** argv) {
         else if (a == "--profile")               do_profile = true;
         else if (a == "--top5")                  show_top5 = true;
         else if (a == "--ngram")                 use_ngram = true;
+        else if (a == "--tau0" && i + 1 < argc)  tau0 = std::atof(argv[++i]);
+        else if (a == "--tau1" && i + 1 < argc)  tau1 = std::atof(argv[++i]);
+        else if (a == "--moe-p" && i + 1 < argc) moe_p = std::atof(argv[++i]);
+        else if (a == "--moe-kmin" && i + 1 < argc) moe_kmin = (uint32_t)std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             fprintf(stderr,
                 "Usage: %s --model <Qwen4-35B-A3B-00001-of-00002.gguf> [options]\n"
@@ -3995,6 +4073,10 @@ int main(int argc, char** argv) {
         eng.mtp_pos_offset  = mtp_pos_off;
         eng.ngram_enabled   = use_ngram;
         eng.use_nax_prefill = use_nax;
+        eng.mtp_tau0        = tau0;
+        eng.mtp_tau1        = tau1;
+        eng.moe_p_thresh    = moe_p;
+        eng.moe_k_min       = moe_kmin;
 
         if (prefill_len == -2) {
             // Stage-by-stage GPU timing of 1 NAX prefill chunk (B=512)!
@@ -4043,6 +4125,11 @@ int main(int argc, char** argv) {
                     [enc setBuffer:eng.buf_dn_conv_hist[ri] offset:0 atIndex:2];
                     [enc setBuffer:eng.buf_pf_qkv_conv offset:0 atIndex:3];
                     [enc setBytes:&B length:sizeof(uint32_t) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(64, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:eng.pso_pf_dn_conv_hist_upd];
+                    [enc setBuffer:eng.buf_pf_qkvz_ba offset:0 atIndex:0];
+                    [enc setBuffer:eng.buf_dn_conv_hist[ri] offset:0 atIndex:1];
+                    [enc setBytes:&B length:sizeof(uint32_t) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     [enc setComputePipelineState:eng.pso_pf_dn_ssm_fast];
                     [enc setBuffer:eng.buf_pf_qkv_conv offset:0 atIndex:0];
@@ -4074,7 +4161,7 @@ int main(int argc, char** argv) {
                     [enc setBuffer:eng.buf_pf_qsa_sel offset:0 atIndex:4];
                     [enc setBuffer:eng.buf_pf_attn_h offset:0 atIndex:5];
                     [enc setBytes:&qp length:sizeof(PFQSAParams) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     eng.encode_pf_gemm_q4a(enc, L.qsa_out, eng.buf_pf_attn_h, eng.buf_pf_proj_y, B);
                 }
             });

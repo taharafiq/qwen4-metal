@@ -2,16 +2,20 @@
 
 A standalone, zero-dependency C++20 / Objective-C++ / Apple Metal 4 inference engine built from scratch to push **Qwen4-35B-A3B** (40-layer hybrid 30L Gated DeltaNet + 10L Qwen Sparse Attention + 4-branch Hyper-Connections + 256-expert MoE + Layer-2 10M Engram PLE + `blk.40` MTP + 27-layer Qwen4-VL Vision) to the memory-bandwidth and NAX compute roofline of **Apple Silicon (M5 Max)**.
 
-Built via structured autoresearch (`EXP-000` → `EXP-012`) with immutable Day-0 quality gates spanning **193 benchmark tasks** (31-task multi-reasoning across `off`/`low`/`high`, 150-task GSM8K / HumanEval / MMLU-Pro, 6-task multimodal vision, and 6-task `1.2K`–`50.2K` cold prefill & warm prefix caching):
+Built via structured autoresearch (`EXP-000` → `EXP-018`, 20 logged runs) with immutable Day-0 quality gates spanning **193 benchmark tasks** (31-task multi-reasoning across `off`/`low`/`high`, 150-task GSM8K / HumanEval / MMLU-Pro, 6-task multimodal vision, and 6-task `1.2K`–`50.2K` cold prefill & warm prefix caching):
 
-- **206.4 tok/s mean decode** (**220.7 tok/s** coding, **260.0 tok/s peak**) — **2.52×** faster than `llama.cpp` base (`81.8 tok/s`) and **1.91×** faster than `llama.cpp` + MTP-2 (`107.8 tok/s`), cutting 31-task end-to-end wall time by **1.94×** (`86.8 s` vs. `168.6 s`)
+- **202.6–206.4 tok/s mean decode** (**220.7 tok/s** coding, **264.3 tok/s lossless peak**) — **2.52×** faster mean (**3.23×** peak) than `llama.cpp` base (`81.8 tok/s`) and **1.91×** faster than `llama.cpp` + MTP-2 (`107.8 tok/s`), cutting 31-task end-to-end wall time by **1.91–1.94×** (`86.8–88.1 s` vs. `168.6 s`)
 - **96.4% core accuracy (27/28) with 0/31 degenerates** — strictly beating `llama.cpp` + MTP-2 (`26/28 = 92.9%`), verified on **150 public tasks** (**98.0% GSM8K**, **86.0% HumanEval `pass@1`**, **76.0% MMLU-Pro** at `191.6 tok/s` mean)
-- **97.5% of M5 Max's `534.6 GB/s` DRAM peak** — via affine `Q4_1` (`half2(scale, min)`, `gs=32`) repacked weights, **1-Bit Full-2048-Dim Vocab Shortlist LM Head** (`0.126 ms`, `525 GB/s`, **7.0×** faster 248K vocab projection with 100% Top-16 recall), FP16 DeltaNet SSM state with FP32 register recurrence, and single-CommandBuffer fused MTP-2 + 4/3-gram suffix speculative decoding
-- **2,847 tok/s cold prefill** (`1.2K`) / **1,816 tok/s** (`50.2K` needle-in-a-haystack) via **Metal 4.0 Hardware Neural Accelerators (`mpp::tensor_ops::matmul2d`)** — **1.78×** faster than `llama.cpp` (`1,600 tok/s`), paired with a **3-tier exact prefix KV/SSM cache** (`51.4–66.0 ms` warm Turn-2 TTFT up to `50.2K` context)
-- **41.6–48.5 ms native Metal 4.0 NAX Vision (`mmproj-F16.gguf`)** — full 27-layer Qwen4-VL ViT + FP32 pre-RoPE QKV + 2D Vision RoPE + split `64+16` NAX FlashAttention + `2×2` merger + 3D mRoPE + Apple `ImageIO`/`CoreGraphics` decode + 8-slot image embedding cache — **2.69× faster mean cold vision TTFT** (`359.8 ms` vs. `967.0 ms`), `59.5 ms` warm Turn-2 TTFT, and **6/6 (100%)** vision accuracy
+- **97.5% of M5 Max's `534.6 GB/s` DRAM peak** — via affine `Q4_1` (`half2(scale, min)`, `gs=32`) repacked weights, **1-Bit Full-2048-Dim Vocab Shortlist LM Head** (`0.126 ms`, `525 GB/s`, **7.0×** faster 248K vocab projection with 100% Top-16 recall), FP16 DeltaNet SSM state with FP32 register recurrence, and single-CommandBuffer fused MTP-2 + O(1) 64K 4-gram hash Prompt Lookup Decoding (PLD)
+- **3,479 tok/s cold prefill** (`1.2K` live server / **3,636 tok/s** CLI) / **2,345 tok/s** (`50.2K` needle-in-a-haystack, `21.4 s` vs. `35.7 s`) via **Metal 4.0 Hardware Neural Accelerators (`mpp::tensor_ops::matmul2d`)** with `B=2048/1024` adaptive chunks, 2D-parallel `conv1d`, preloaded FP16 SSM, and **`8×`-GQA-shared QSA FlashAttention** — **2.18×** (`1.2K`) and **1.67×** (`50.2K`) faster than `llama.cpp`, paired with a **3-tier exact prefix KV/SSM cache** (**`49.0–49.7 ms`** warm Turn-2 TTFT up to `50.2K` context — **1.91× faster**)
+- **47–49 ms native Metal 4.0 NAX Vision (`mmproj-F16.gguf`)** — full 27-layer Qwen4-VL ViT + FP32 pre-RoPE QKV + 2D Vision RoPE + split `64+16` NAX FlashAttention + `2×2` merger + 3D mRoPE + Apple `ImageIO`/`CoreGraphics` decode + 8-slot image embedding cache — **2.85× faster mean cold vision TTFT** (`338.9 ms` vs. `967.0 ms`), `60.6 ms` warm Turn-2 TTFT, and **6/6 (100%)** vision accuracy
 - **Zero external dependencies** — compiles directly with Xcode Command Line Tools (`clang++`, Metal 4, `ImageIO`, `CoreGraphics`) and serves an OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/models`, `/health`) using Python 3.10+ standard library only (including a built-in pure-Python GGUF byte-level BPE tokenizer)
 
-> **Interactive Dashboard & Lab Notebook:** Open [`docs/dashboard.html`](docs/dashboard.html) for the interactive Pareto frontier, throughput progression, and full benchmark breakdown, or read [`EXPERIMENTS.md`](EXPERIMENTS.md) and [`results.tsv`](results.tsv) for all 14 kept and discarded experiments.
+> **Interactive Dashboard & Lab Notebook:** Open [`docs/dashboard.html`](docs/dashboard.html) for the interactive Pareto frontier, throughput progression, and full benchmark breakdown, or read [`EXPERIMENTS.md`](EXPERIMENTS.md) and [`results.tsv`](results.tsv) for all 20 kept and discarded experiments.
+
+![Qwen4-35B-A3B End-to-End Speedups on Apple M5 Max](docs/assets/02_end_to_end_speedups.png)
+
+![Quality vs Speed Pareto Frontier on Apple M5 Max](docs/assets/01_pareto_frontier.png)
 
 ---
 
@@ -29,7 +33,10 @@ Evaluated apples-to-apples across Coding, Math, Logic, IFEval, Long-Context, and
 | `EXP-004` Metal 4 Affine `Q4_1` + `Q8A` LM (`B=1`) | **28/28 (100.0%)** | 0 | 104.2 tok/s | 112.1 | 183.7 s | 1.27× |
 | `EXP-006` + 1-Bit Shortlist LM + Single-CB MTP-2 + N-gram | 27/28 (96.4%) | 0 | 188.1 tok/s | 260.0 | 103.5 s | 2.30× |
 | `EXP-009` + FP16 SSM State + Unpack-Once + 4/3-gram | **28/28 (100.0%)** | 0 | 200.6 tok/s | 255.4 | 102.5 s | 2.45× |
-| **`EXP-012` Unified Metal 4 (NAX Prefill + Cache + Vision + MTP-2)** | **27/28 (96.4%)** | **0** | **206.4 tok/s** | **260.0** | **86.8 s** | **2.52× (3.08× peak)** |
+| `EXP-012` Unified Metal 4 v11 (NAX v1 + Cache + Vision + MTP-2) | 27/28 (96.4%) | 0 | 206.4 tok/s | 260.0 | **86.8 s** | 2.52× (3.18× peak) |
+| `EXP-016` Dynamic `top-p=0.85` MoE (`k_min=4`) *(discarded)* | 25/28 (89.3%) | 0 | 218.2 tok/s | 267.6 | 96.1 s | *(discarded)* |
+| `EXP-017` Uniform 3-Bit `WHT32-LM3` Routed MoE *(discarded)* | 19/28 (67.9%) | 0 | 231.5 tok/s | 238.0 | 111.1 s | *(discarded)* |
+| **`EXP-018` Final Lossless v12 (NAX v2 + `8×`-GQA + O(1) 64K PLD)** | **27/28 (96.4%)** | **0** | **202.6 tok/s** | **264.3** | **88.1 s** | **2.48× (3.23× peak)** |
 
 ### 2. 150-Task Public Benchmarks (`bench/standard_evals.py`, `effort=low`)
 
@@ -42,25 +49,25 @@ Evaluated apples-to-apples across Coding, Math, Logic, IFEval, Long-Context, and
 
 ### 3. Cold Prefill & 3-Tier Exact Prefix Cache (`bench/multimodal_prefill_eval.py`)
 
-| Task | Prompt Tokens | Cached | `llama.cpp` MTP | **Metal 4 NAX** | Speedup | Gate |
+| Task | Prompt Tokens | Cached | `llama.cpp` MTP | **Metal 4 NAX v2 (`EXP-018`)** | Speedup | Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `prefill_1k_cold` | 1,181 | 0 | 1,600 tok/s | **2,847 tok/s** | **1.78×** | PASS |
-| `prefill_1k_warm` | 1,219 | 1,189 | 91.3 ms TTFT | **51.4 ms TTFT** | **1.78×** | PASS |
-| `prefill_4k_cold` | 4,537 | 0 | 1,474 tok/s | **2,287 tok/s** | **1.55×** | PASS |
-| `prefill_16k_cold` | 16,869 | 0 | 1,431 tok/s | **2,150 tok/s** | **1.50×** | PASS |
-| `prefill_48k_cold` | 50,152 | 0 | 1,406 tok/s | **1,816 tok/s** | **1.29×** | PASS |
-| `prefill_48k_warm` | 50,187 | 50,163 | 94.9 ms TTFT | **66.0 ms TTFT** | **1.44×** | PASS |
+| `prefill_1k_cold` | 1,181 | 0 | 1,600 tok/s | **3,479 tok/s** (`3,636` CLI) | **2.18×** | PASS |
+| `prefill_1k_warm` | 1,208 | 1,189 | 91.3 ms TTFT | **49.0 ms TTFT** | **1.86×** | PASS |
+| `prefill_4k_cold` | 4,467 | 0 | 1,472 tok/s | **2,661 tok/s** | **1.81×** | PASS |
+| `prefill_16k_cold` | 16,922 | 0 | 1,437 tok/s | **2,513 tok/s** | **1.75×** | PASS |
+| `prefill_48k_cold` | 50,154 | 0 | 1,406 tok/s | **2,345 tok/s** (`21.4 s`) | **1.67×** | PASS |
+| `prefill_48k_warm` | 50,182 | 50,163 | 94.9 ms TTFT | **49.7 ms TTFT** | **1.91×** | PASS |
 
 ### 4. Native Metal 4.0 NAX Vision (`mmproj-F16.gguf`, 27-Layer Qwen4-VL ViT)
 
 | Task | Prompt Tokens | Vision Encode | Metal 4 TTFT | `llama.cpp` TTFT | TTFT Speedup | Decode | Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `vis_ticket_640` (`640×480`) | 343 | **41.6–48.5 ms** | **188.6–191.4 ms** | 431.1 ms | **2.25×** | 198.0 t/s | PASS |
-| `vis_chart_1024` (`1024×768`) | 821 | **127.4 ms** | **405.2 ms** | 1,152.3 ms | **2.84×** | 219.9 t/s | PASS |
-| `vis_code_1024` (`1024×640`) | 716 | **95.3 ms** | **342.3 ms** | 989.9 ms | **2.89×** | 217.6 t/s | PASS |
-| `vis_invoice_800` (`800×900`) | 748 | **125.0 ms** | **381.1 ms** | 1,039.2 ms | **2.73×** | 200.6 t/s | PASS |
-| `vis_diagram_1280` (`1280×720`) | 934 | **161.5 ms** | **479.2 ms** | 1,222.5 ms | **2.55×** | 221.9 t/s | PASS |
-| `vis_warm_turn2` (cached img) | 1,075 | **0.2 ms** | **59.5 ms** | 164.5 ms | **2.76×** | 201.3 t/s | PASS |
+| `vis_ticket_640` (`640×480`) | 343 | **49.5 ms** | **181.4 ms** | 431.1 ms | **2.38×** | 205.0 t/s | PASS |
+| `vis_chart_1024` (`1024×768`) | 821 | **120.3 ms** | **372.7 ms** | 1,152.3 ms | **3.09×** | 210.0 t/s | PASS |
+| `vis_code_1024` (`1024×640`) | 716 | **90.2 ms** | **318.5 ms** | 988.4 ms | **3.10×** | 196.4 t/s | PASS |
+| `vis_invoice_800` (`800×900`) | 748 | **119.9 ms** | **363.4 ms** | 1,040.6 ms | **2.86×** | 190.3 t/s | PASS |
+| `vis_diagram_1280` (`1280×720`) | 934 | **159.2 ms** | **458.6 ms** | 1,222.5 ms | **2.67×** | 187.3 t/s | PASS |
+| `vis_warm_turn2` (cached img) | 1,039 | **0.2 ms** | **60.6 ms** | 164.5 ms | **2.71×** | 201.7 t/s | PASS |
 
 ---
 

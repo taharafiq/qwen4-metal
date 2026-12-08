@@ -1039,6 +1039,8 @@ kernel void moe_router_topk_dedup_batch_kernel(
         device uint*        n_uniq_out   [[buffer(5)]],
         constant uint&      B            [[buffer(6)]],
         constant uint&      k_eff        [[buffer(7)]],
+        constant float&     p_thresh     [[buffer(8)]],
+        constant uint&      k_min        [[buffer(9)]],
         uint tid [[thread_position_in_threadgroup]],
         uint sid [[simdgroup_index_in_threadgroup]],
         uint lid [[thread_index_in_simdgroup]]) {
@@ -1082,9 +1084,27 @@ kernel void moe_router_topk_dedup_batch_kernel(
         }
         if (lid == 0) {
             float inv = (sum_top > 0.0f) ? (1.0f / sum_top) : (1.0f / float(k_eff));
+            uint k_use = k_eff;
+            if (p_thresh > 0.0f && p_thresh < 0.999f) {
+                float cum = 0.0f;
+                k_use = 0;
+                for (uint k = 0; k < k_eff; ++k) {
+                    cum += wts[k] * inv;
+                    k_use = k + 1;
+                    if (k_use >= k_min && cum >= p_thresh) break;
+                }
+            }
+            float sub_sum = 0.0f;
+            for (uint k = 0; k < k_use; ++k) sub_sum += wts[k];
+            float inv_r = (sub_sum > 0.0f) ? (1.0f / sub_sum) : (1.0f / float(k_use));
             for (uint k = 0; k < k_eff; ++k) {
-                s_top_ids[b][k] = ids[k];
-                top_wts[b * 9 + k] = wts[k] * inv;
+                if (k < k_use) {
+                    s_top_ids[b][k] = ids[k];
+                    top_wts[b * 9 + k] = wts[k] * inv_r;
+                } else {
+                    s_top_ids[b][k] = 999u;
+                    top_wts[b * 9 + k] = 0.0f;
+                }
             }
             top_wts[b * 9 + 8] = sigmoid_f(lg[256]);
         }
@@ -1322,8 +1342,11 @@ kernel void moe_down_reduce_hc_batch_kernel(
 
     float tot = 0.0f;
     for (uint k = 0; k < k_eff; ++k) {
-        uint u = top_slot_idx[b * 8 + k];
-        tot += top_wts[b * 9 + k] * down_part[((ulong)u * MAX_B + b) * 2048 + row];
+        float w = top_wts[b * 9 + k];
+        if (w > 0.0f) {
+            uint u = top_slot_idx[b * 8 + k];
+            tot += w * down_part[((ulong)u * MAX_B + b) * 2048 + row];
+        }
     }
     tot += top_wts[b * 9 + 8] * down_part[((ulong)max_slots * MAX_B + b) * 2048 + row];
 

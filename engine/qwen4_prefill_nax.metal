@@ -11,7 +11,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 constant float PF_RMS_EPS = 1e-6f;
-constant uint  PF_MAX_B   = 1024;
+constant uint  PF_MAX_B   = 2048;
 
 static inline float pf_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float pf_silu(float x)    { return x / (1.0f + exp(-x)); }
@@ -27,11 +27,11 @@ struct PFMoeGroup {
     uint     n_tiles;
     uint     exp_off[257];
     uint     exp_cnt[256];
-    uint16_t tile_eid[512];
-    uint16_t tile_off[512];
-    uint16_t tile_cnt[512];
-    uint16_t pair_tok[8192];
-    uint16_t tok_slot_pos[8192];
+    uint16_t tile_eid[1024];
+    uint16_t tile_off[1024];
+    uint16_t tile_cnt[1024];
+    uint16_t pair_tok[16384];
+    uint16_t tok_slot_pos[16384];
 };
 
 struct PFQSAParams {
@@ -266,7 +266,7 @@ static inline void run_pf_hc_up_nax(
         const device uint4* W_q,
         const device half2* W_s,
         device half*        lo_h,   // [B, 256] half
-        const device float* xn,     // [B, 4, 2048] float
+        const device float* xn,     // [B, 4, 2048] float (lossless FP32!)
         device float*       mixed,  // [B, 2048] float
         device half*        mixed_h,// [B, 2048] half
         threadgroup float*  sh_G,   // 64 * 64 floats = 16 KB (aliased with 8 KB sh_W)
@@ -470,47 +470,60 @@ kernel void pf_ple_gate_conv_add_kernel(
 // ============================================================================
 // 5. Gated DeltaNet Prefill (In-Place Conv + Register-Resident FP16 SSM -> F16 out!)
 // ============================================================================
+// 100% 2D-Parallel Causal Conv1d (k=4) + SiLU + L2 Norm! Grid: (64, B, 1), TG: 128 threads!
 kernel void pf_dn_conv_l2_kernel(
         const device float* qkvz_ba   [[buffer(0)]], // [B, 12352]
         const device float* conv_w    [[buffer(1)]],
-        device float*       conv_hist [[buffer(2)]], // [3, 8192] in/out
+        const device float* conv_hist [[buffer(2)]], // [3, 8192] read-only during parallel conv
         device float*       qkv_out   [[buffer(3)]], // [B, 8192]
         constant uint&      B         [[buffer(4)]],
-        uint head [[threadgroup_position_in_grid]],
-        uint tid  [[thread_position_in_threadgroup]],
-        uint sid  [[simdgroup_index_in_threadgroup]],
-        uint lid  [[thread_index_in_simdgroup]]) {
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
     threadgroup float s_sum[4];
+    const uint head = tgid.x;
+    const uint b    = tgid.y;
+    if (b >= B) return;
     const uint conv_dim = 8192;
     const uint ch = head * 128 + tid;
     const device float* wc = conv_w + ch * 4;
 
-    float h0 = conv_hist[0 * conv_dim + ch];
-    float h1 = conv_hist[1 * conv_dim + ch];
-    float h2 = conv_hist[2 * conv_dim + ch];
+    float x3 = qkvz_ba[(ulong)b * 12352 + ch];
+    float x2 = (b >= 1) ? qkvz_ba[(ulong)(b - 1) * 12352 + ch] : conv_hist[2 * conv_dim + ch];
+    float x1 = (b >= 2) ? qkvz_ba[(ulong)(b - 2) * 12352 + ch] : conv_hist[(1 + b) * conv_dim + ch];
+    float x0 = (b >= 3) ? qkvz_ba[(ulong)(b - 3) * 12352 + ch] : conv_hist[b * conv_dim + ch];
 
-    for (uint b = 0; b < B; ++b) {
-        float x = qkvz_ba[(ulong)b * 12352 + ch];
-        float y = pf_silu(wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * x);
-        h0 = h1; h1 = h2; h2 = x;
-        if (head < 32) {
-            float ps = simd_sum(y * y);
-            if (lid == 0) s_sum[sid] = ps;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
-            y *= rsqrt(tot + PF_RMS_EPS);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        qkv_out[(ulong)b * conv_dim + ch] = y;
+    float y = pf_silu(wc[0] * x0 + wc[1] * x1 + wc[2] * x2 + wc[3] * x3);
+    if (head < 32) {
+        float ps = simd_sum(y * y);
+        if (lid == 0) s_sum[sid] = ps;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+        y *= rsqrt(tot + PF_RMS_EPS);
     }
-    conv_hist[0 * conv_dim + ch] = h0;
-    conv_hist[1 * conv_dim + ch] = h1;
-    conv_hist[2 * conv_dim + ch] = h2;
+    qkv_out[(ulong)b * conv_dim + ch] = y;
 }
 
-// FAST 64-TG 2-Barrier 8-Token Preloaded Register-Resident FP16 SSM!
-// Grid: (64, 1, 1) (2 TGs per hv -> 100% 40-core saturation!), TG: 256 threads (2x faster barriers!)
-// Writes raw out_f32 [B, 4096], followed by 100% parallel pf_dn_norm_gate_f16_kernel!
+// Race-free 0.002 ms Conv1d history tail update: Grid (64, 1, 1), TG: 128 threads
+kernel void pf_dn_conv_hist_update_kernel(
+        const device float* qkvz_ba   [[buffer(0)]],
+        device float*       conv_hist [[buffer(1)]],
+        constant uint&      B         [[buffer(2)]],
+        uint head [[threadgroup_position_in_grid]],
+        uint tid  [[thread_position_in_threadgroup]]) {
+    const uint conv_dim = 8192;
+    const uint ch = head * 128 + tid;
+    float n0 = (B >= 3) ? qkvz_ba[(ulong)(B - 3) * 12352 + ch] : conv_hist[B * conv_dim + ch];
+    float n1 = (B >= 2) ? qkvz_ba[(ulong)(B - 2) * 12352 + ch] : conv_hist[(1 + B) * conv_dim + ch];
+    float n2 = qkvz_ba[(ulong)(B - 1) * 12352 + ch];
+    conv_hist[0 * conv_dim + ch] = n0;
+    conv_hist[1 * conv_dim + ch] = n1;
+    conv_hist[2 * conv_dim + ch] = n2;
+}
+
+// FAST 64-TG 2-Barrier 8-Token Preloaded (Q, K, V, beta, g_exp) Register-Resident FP16 SSM!
+// Grid: (64, 1, 1) (2 TGs per hv -> 100% 40-core saturation, only 2x Q/K reads, coalesced M!), TG: 256 threads
 kernel void pf_dn_ssm_fast_kernel(
         const device float* qkv_conv [[buffer(0)]], // [B, 8192]
         const device float* qkvz_ba  [[buffer(1)]], // [B, 12352]
@@ -520,9 +533,12 @@ kernel void pf_dn_ssm_fast_kernel(
         device float*       out_f32  [[buffer(5)]], // [B, 4096] FP32
         constant uint&      B        [[buffer(6)]],
         uint tg  [[threadgroup_position_in_grid]],
-        uint tid [[thread_position_in_threadgroup]]) {
+        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_q[8][128];       // 4 KB
     threadgroup float s_k[8][128];       // 4 KB
+    threadgroup float s_v[8][64];        // 2 KB (preloaded coalesced V!)
+    threadgroup float s_beta[8];         // 32 B
+    threadgroup float s_gexp[8];         // 32 B
     threadgroup float s_pred[2][4][64];  // 2 KB (double-buffered -> zero trailing barrier!)
     threadgroup float s_out[2][4][64];   // 2 KB
 
@@ -545,7 +561,6 @@ kernel void pf_dn_ssm_fast_kernel(
 
     for (uint b0 = 0; b0 < B; b0 += 8) {
         const uint nb = min(8u, B - b0);
-        // 256 threads cooperatively preload up to 8 tokens of Q & K (8 * 128 = 1024 floats each)
         for (uint idx = tid; idx < nb * 128; idx += 256) {
             uint t = idx >> 7;
             uint d = idx & 127u;
@@ -553,14 +568,23 @@ kernel void pf_dn_ssm_fast_kernel(
             s_q[t][d] = qkv_b[0    + hk * 128 + d];
             s_k[t][d] = qkv_b[2048 + hk * 128 + d];
         }
+        for (uint idx = tid; idx < nb * 64; idx += 256) {
+            uint t = idx >> 6;
+            uint d = idx & 63u;
+            s_v[t][d] = qkv_conv[(ulong)(b0 + t) * 8192 + 4096 + hv * 128 + jhalf * 64 + d];
+        }
+        if (tid < nb) {
+            const device float* raw_b = qkvz_ba + (ulong)(b0 + tid) * 12352;
+            s_beta[tid] = pf_sigmoid(raw_b[12288 + hv]);
+            s_gexp[tid] = exp(pf_softplus(raw_b[12320 + hv] + dt_h) * a_h);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint t = 0; t < nb; ++t) {
             const uint b  = b0 + t;
             const uint db = t & 1u;
-            const device float* raw_b = qkvz_ba + (ulong)b * 12352;
-            const float beta_h = pf_sigmoid(raw_b[12288 + hv]);
-            const float g_exp  = exp(pf_softplus(raw_b[12320 + hv] + dt_h) * a_h);
+            const float beta_h = s_beta[t];
+            const float g_exp  = s_gexp[t];
 
             float pred_p = 0.0f;
             #pragma unroll
@@ -573,7 +597,7 @@ kernel void pf_dn_ssm_fast_kernel(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             float pred = s_pred[db][0][jl] + s_pred[db][1][jl] + s_pred[db][2][jl] + s_pred[db][3][jl];
-            float delta_j = (qkv_conv[(ulong)b * 8192 + 4096 + hv * 128 + j] - pred) * beta_h;
+            float delta_j = (s_v[t][jl] - pred) * beta_h;
 
             float out_p = 0.0f;
             #pragma unroll
@@ -590,7 +614,6 @@ kernel void pf_dn_ssm_fast_kernel(
                 out_f32[(ulong)b * 4096 + hv * 128 + j] = out_j;
             }
         }
-        // Barrier before next 8-token s_q/s_k reload
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -956,7 +979,8 @@ kernel void pf_qsa_idx_topk512_kernel(
     }
 }
 
-// Causal FlashAttention -> F16 out_h ready for NAX! Grid: (16, B, 1), TG: 256 threads
+// 8x-GQA-Shared Causal FlashAttention -> F16 out_h ready for NAX!
+// Grid: (2, B, 1) (1 TG per kv_h = 8 Q heads share K/V in 8 KB SMEM -> 8x LESS KV DRAM BW!), TG: 256 (8 SGs)
 kernel void pf_qsa_flash_attn_f16_kernel(
         const device float* q_in     [[buffer(0)]], // [B, 4096]
         const device float* gate_in  [[buffer(1)]], // [B, 4096]
@@ -969,16 +993,16 @@ kernel void pf_qsa_flash_attn_f16_kernel(
         uint  tid  [[thread_index_in_threadgroup]],
         uint  sid  [[simdgroup_index_in_threadgroup]],
         uint  lid  [[thread_index_in_simdgroup]]) {
-    threadgroup float s_m[8];
-    threadgroup float s_l[8];
-    threadgroup float s_o[8][256];
+    threadgroup half sh_K[8][256]; // 4 KB
+    threadgroup half sh_V[8][256]; // 4 KB
 
-    const uint h = tgid.x, b = tgid.y;
+    const uint kv_h = tgid.x;          // 0 or 1
+    const uint b    = tgid.y;
+    const uint h    = kv_h * 8 + sid;  // each SG owns 1 of the 8 Q heads sharing kv_h!
     const uint seq_len = P.pos0 + b + 1;
     const uint n_pool  = seq_len >> 2;
     const bool use_sp  = (seq_len > 2048 && n_pool > 512);
 
-    const uint kv_h = h >> 3;
     const device half* K_base = k_cache + (ulong)kv_h * P.max_seq * 256;
     const device half* V_base = v_cache + (ulong)kv_h * P.max_seq * 256;
     const device uint* sb     = sel_blks + (ulong)b * 512;
@@ -991,46 +1015,44 @@ kernel void pf_qsa_flash_attn_f16_kernel(
     }
 
     float m_i = -1e30f, l_i = 0.0f;
-    uint total_items = use_sp ? (2048 + (seq_len - n_pool * 4)) : seq_len;
+    const uint total_items = use_sp ? (2048 + (seq_len - n_pool * 4)) : seq_len;
 
-    for (uint idx = sid; idx < total_items; idx += 8) {
-        uint t = use_sp ? ((idx < 2048) ? (sb[idx >> 2] * 4 + (idx & 3u)) : (n_pool * 4 + (idx - 2048))) : idx;
-        const device half* kt = K_base + (ulong)t * 256;
-        const device half* vt = V_base + (ulong)t * 256;
-
-        float score = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) score += q_reg[k] * float(kt[lid + k * 32]);
-        score = simd_sum(score);
-
-        float m_new = max(m_i, score);
-        float alpha = exp(m_i - m_new);
-        float p     = exp(score - m_new);
-        l_i = l_i * alpha + p;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) o_reg[k] = o_reg[k] * alpha + p * float(vt[lid + k * 32]);
-        m_i = m_new;
-    }
-
-    if (lid == 0) { s_m[sid] = m_i; s_l[sid] = l_i; }
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) s_o[sid][lid + k * 32] = o_reg[k];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float g_max = -1e30f;
-    #pragma unroll
-    for (int s = 0; s < 8; ++s) g_max = max(g_max, s_m[s]);
-    float g_l = 0.0f, g_o = 0.0f;
-    #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        if (s_l[s] > 0.0f) {
-            float w = exp(s_m[s] - g_max);
-            g_l += s_l[s] * w;
-            g_o += s_o[s][tid] * w;
+    for (uint base_idx = 0; base_idx < total_items; base_idx += 8) {
+        const uint nb = min(8u, total_items - base_idx);
+        // All 256 threads cooperatively load nb x 256 halfs of K & V (100% coalesced!)
+        for (uint u = 0; u < nb; ++u) {
+            uint idx = base_idx + u;
+            uint t = use_sp ? ((idx < 2048) ? (sb[idx >> 2] * 4 + (idx & 3u)) : (n_pool * 4 + (idx - 2048))) : idx;
+            sh_K[u][tid] = K_base[(ulong)t * 256 + tid];
+            sh_V[u][tid] = V_base[(ulong)t * 256 + tid];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint u = 0; u < nb; ++u) {
+            float score = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) score += q_reg[k] * float(sh_K[u][lid + k * 32]);
+            score = simd_sum(score);
+
+            float m_new = max(m_i, score);
+            float alpha = exp(m_i - m_new);
+            float p     = exp(score - m_new);
+            l_i = l_i * alpha + p;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) o_reg[k] = o_reg[k] * alpha + p * float(sh_V[u][lid + k * 32]);
+            m_i = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float attn_val = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
-    out_h[(ulong)b * 4096 + h * 256 + tid] = half(attn_val * pf_sigmoid(gate_in[(ulong)b * 4096 + h * 256 + tid]));
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint d = lid + k * 32;
+        float attn_val = o_reg[k] * inv_l;
+        float g = gate_in[(ulong)b * 4096 + h * 256 + d];
+        out_h[(ulong)b * 4096 + h * 256 + d] = half(attn_val * pf_sigmoid(g));
+    }
 }
 
 // ============================================================================

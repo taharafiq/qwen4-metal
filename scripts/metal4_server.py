@@ -204,6 +204,8 @@ class Metal4Runtime:
         k_verify: int = 8,
         k_draft: int = 8,
         ngram: bool = True,
+        moe_p: float = 1.0,
+        moe_kmin: int = 4,
     ):
         lib_path = str(REPO_ROOT / "build" / "libqwen4_metal4.dylib")
         self.lib = ctypes.CDLL(lib_path)
@@ -266,6 +268,7 @@ class Metal4Runtime:
         ]
         self.lib.qwen4_spec_round.restype = ctypes.c_uint32
         self.lib.qwen4_set_ngram.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.qwen4_set_moe_topp.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_uint32]
         self.lib.qwen4_get_spec_stats.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint64),
@@ -294,6 +297,7 @@ class Metal4Runtime:
         self.k_draft = k_draft
         self.ngram = ngram
         self.lib.qwen4_set_ngram(self.handle, 1 if ngram else 0)
+        self.lib.qwen4_set_moe_topp(self.handle, ctypes.c_float(moe_p), ctypes.c_uint32(moe_kmin))
         self.has_vision = False
         if mmproj_path and os.path.isfile(mmproj_path):
             vis_metal = str(REPO_ROOT / "engine" / "qwen4_vision_nax.metal")
@@ -303,12 +307,13 @@ class Metal4Runtime:
         self._last_prompt_str = ""
         self._last_prompt_ids: list[int] = []
 
-        # Quick 16-token warmup to pre-fault GPU weight pages before Task #1!
+        # Quick warmup: pre-fault NAX prefill + all 256 MoE weight pages + MTP decode before Request #1!
         tw0 = time.monotonic()
-        warm = (ctypes.c_int32 * 8)(248045, 846, 198, 27, 325, 29, 12, 248044)
+        warm_base = [248045, 846, 198, 27, 325, 29, 12, 248044]
+        warm260 = (ctypes.c_int32 * 260)(*[(warm_base[i % 8] + (i * 17) % 1000) for i in range(260)])
         self.lib.qwen4_reset(self.handle)
         if self.mtp > 0:
-            nt = self.lib.qwen4_prefill_batch(self.handle, warm, 8, 1, self.k_draft)
+            nt = self.lib.qwen4_prefill_cached(self.handle, warm260, 260, 1, self.k_draft)
             ob = (ctypes.c_int32 * 8)()
             for _ in range(3):
                 nem = self.lib.qwen4_spec_round(self.handle, nt, self.mtp, self.k_verify, self.k_draft, ob)
@@ -761,6 +766,8 @@ def main():
     ap.add_argument("--mtp", type=int, default=2)
     ap.add_argument("--k-verify", type=int, default=8)
     ap.add_argument("--k-draft", type=int, default=8)
+    ap.add_argument("--moe-p", type=float, default=1.0)
+    ap.add_argument("--moe-kmin", type=int, default=4)
     ap.add_argument("--no-ngram", action="store_true")
     args = ap.parse_args()
 
@@ -774,6 +781,8 @@ def main():
         k_verify=args.k_verify,
         k_draft=args.k_draft,
         ngram=(not args.no_ngram),
+        moe_p=args.moe_p,
+        moe_kmin=args.moe_kmin,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.model_id))
     print(f"[server] Listening on http://{args.host}:{args.port}/v1 (quant={args.quant}, ctx={args.ctx})", file=sys.stderr, flush=True)

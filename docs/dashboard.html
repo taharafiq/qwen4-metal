@@ -60,31 +60,31 @@
     </div>
     <div class="meta">
       <div>Repo: qwen4-metal</div>
-      <div>Updated: 2026-12-07 08:18 </div>
-      <div>Logged Experiments: 14 (8 kept/promoted, 4 discarded)</div>
+      <div>Updated: 2026-12-07 19:39 </div>
+      <div>Logged Experiments: 20 (9 kept/promoted, 9 discarded)</div>
     </div>
   </header>
 
   <div class="kpis">
     <div class="kpi">
       <div class="kpi-k">Promoted Decode (Mean / Peak)</div>
-      <div class="kpi-v ok">206.3 / 260 t/s</div>
-      <div class="kpi-s">2.52× vs llama base (81.8) · 1.91× vs MTP (107.8)</div>
+      <div class="kpi-v ok">202.6 / 264 t/s</div>
+      <div class="kpi-s">2.48× vs llama base (81.8) · 1.88× vs MTP (107.8)</div>
     </div>
     <div class="kpi">
       <div class="kpi-k">End-to-End 31-Task Wall</div>
-      <div class="kpi-v ok">86.8 s</div>
-      <div class="kpi-s">1.94× faster than llama.cpp MTP (168.6s)</div>
+      <div class="kpi-v ok">88.1 s</div>
+      <div class="kpi-s">1.91× faster than llama.cpp MTP (168.6s)</div>
     </div>
     <div class="kpi">
       <div class="kpi-k">Cold Prefill (1.2K → 50.2K)</div>
-      <div class="kpi-v blue">2,847 tok/s</div>
-      <div class="kpi-s">1.78× vs llama (1,600) · 51–66 ms warm Turn-2</div>
+      <div class="kpi-v blue">3,479 tok/s</div>
+      <div class="kpi-s">2.18× vs llama (1,600) · 49.0–49.7 ms warm Turn-2</div>
     </div>
     <div class="kpi">
-      <div class="kpi-k">Vision Encode (640px)</div>
-      <div class="kpi-v purple">48.5 ms</div>
-      <div class="kpi-s">2.69× faster mean TTFT (360 vs 967 ms) · 0.2 ms cached</div>
+      <div class="kpi-k">Vision Cold TTFT (Mean)</div>
+      <div class="kpi-v purple">338.9 ms</div>
+      <div class="kpi-s">2.85× faster vs llama (967 ms) · 48ms 640px · 0.2ms cached</div>
     </div>
     <div class="kpi">
       <div class="kpi-k">31-Task Core Quality</div>
@@ -104,7 +104,7 @@
       <svg id="paretoSvg" viewBox="0 0 580 285" width="100%"></svg>
     </div>
     <div class="panel">
-      <h2>Throughput Progression Across Experiments <span>Mean Decode tok/s · EXP-000 → EXP-012</span></h2>
+      <h2>Throughput Progression Across Experiments <span>Mean Decode tok/s · EXP-000 → EXP-018</span></h2>
       <svg id="progSvg" viewBox="0 0 580 285" width="100%"></svg>
     </div>
   </div>
@@ -136,7 +136,7 @@
 
   <div class="grid2">
     <div class="panel">
-      <h2>Native Metal 4.0 NAX Vision vs. llama.cpp <span>6/6 PASS · mmproj-F16.gguf (27L ViT) · 2.69× Mean TTFT</span></h2>
+      <h2>Native Metal 4.0 NAX Vision vs. llama.cpp <span>6/6 PASS · mmproj-F16.gguf (27L ViT) · 2.85× Mean TTFT</span></h2>
       <table>
         <thead>
           <tr><th>Task</th><th class="num">PToks</th><th class="num">Vis ms</th><th class="num">M4 TTFT</th><th class="num">Llama TTFT</th><th class="num">Speedup</th><th class="num">Decode</th><th>Gate</th></tr>
@@ -145,61 +145,61 @@
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_ticket_640</td>
               <td class="num">343</td>
-              <td class="num" style="color:var(--purple);font-weight:700">48.5 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">191.4 ms</td>
+              <td class="num" style="color:var(--purple);font-weight:700">49.5 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">181.4 ms</td>
               <td class="num">431.1 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.25×</td>
-              <td class="num">198.0 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">2.38×</td>
+              <td class="num">205.0 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_chart_1024</td>
               <td class="num">821</td>
-              <td class="num" style="color:var(--purple);font-weight:700">127.4 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">405.2 ms</td>
+              <td class="num" style="color:var(--purple);font-weight:700">120.3 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">372.7 ms</td>
               <td class="num">1152.3 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.84×</td>
-              <td class="num">196.7 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">3.09×</td>
+              <td class="num">210.0 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_code_1024</td>
               <td class="num">716</td>
-              <td class="num" style="color:var(--purple);font-weight:700">95.3 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">342.3 ms</td>
+              <td class="num" style="color:var(--purple);font-weight:700">90.2 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">318.5 ms</td>
               <td class="num">988.4 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.89×</td>
-              <td class="num">220.9 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">3.10×</td>
+              <td class="num">196.4 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_invoice_800</td>
               <td class="num">748</td>
-              <td class="num" style="color:var(--purple);font-weight:700">125.0 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">381.1 ms</td>
+              <td class="num" style="color:var(--purple);font-weight:700">119.9 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">363.4 ms</td>
               <td class="num">1040.6 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.73×</td>
-              <td class="num">221.9 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">2.86×</td>
+              <td class="num">190.3 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_diagram_1280</td>
               <td class="num">934</td>
-              <td class="num" style="color:var(--purple);font-weight:700">161.5 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">479.2 ms</td>
+              <td class="num" style="color:var(--purple);font-weight:700">159.2 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">458.6 ms</td>
               <td class="num">1222.5 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.55×</td>
-              <td class="num">218.3 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">2.67×</td>
+              <td class="num">187.3 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">vis_warm_turn2</td>
-              <td class="num">1075</td>
+              <td class="num">1039</td>
               <td class="num" style="color:var(--purple);font-weight:700">0.2 ms</td>
-              <td class="num" style="color:var(--green);font-weight:700">59.5 ms</td>
+              <td class="num" style="color:var(--green);font-weight:700">60.6 ms</td>
               <td class="num">164.5 ms</td>
-              <td class="num" style="color:var(--blue);font-weight:700">2.76×</td>
-              <td class="num">213.7 t/s</td>
+              <td class="num" style="color:var(--blue);font-weight:700">2.72×</td>
+              <td class="num">201.7 t/s</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr></tbody>
       </table>
@@ -215,54 +215,54 @@
               <td style="font-family:var(--mono);font-weight:600">prefill_1k_cold</td>
               <td class="num">1,181</td>
               <td class="num">0</td>
-              <td class="num" style="color:var(--green);font-weight:700">2,756 tok/s</td>
+              <td class="num" style="color:var(--green);font-weight:700">3,479 tok/s</td>
               <td class="num">1,599 tok/s</td>
-              <td class="num" style="color:var(--blue);font-weight:700">1.72×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">2.18×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">prefill_1k_warm</td>
               <td class="num">1,208</td>
               <td class="num">1,189</td>
-              <td class="num" style="color:var(--green);font-weight:700">52.4 ms TTFT</td>
+              <td class="num" style="color:var(--green);font-weight:700">49.0 ms TTFT</td>
               <td class="num">91.3 ms TTFT</td>
-              <td class="num" style="color:var(--blue);font-weight:700">1.74×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">1.86×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">prefill_4k_cold</td>
               <td class="num">4,467</td>
               <td class="num">0</td>
-              <td class="num" style="color:var(--green);font-weight:700">1,575 tok/s</td>
+              <td class="num" style="color:var(--green);font-weight:700">2,661 tok/s</td>
               <td class="num">1,446 tok/s</td>
-              <td class="num" style="color:var(--blue);font-weight:700">1.09×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">1.84×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">prefill_16k_cold</td>
               <td class="num">16,922</td>
               <td class="num">0</td>
-              <td class="num" style="color:var(--green);font-weight:700">1,557 tok/s</td>
+              <td class="num" style="color:var(--green);font-weight:700">2,513 tok/s</td>
               <td class="num">1,378 tok/s</td>
-              <td class="num" style="color:var(--blue);font-weight:700">1.13×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">1.82×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">prefill_48k_cold</td>
               <td class="num">50,154</td>
               <td class="num">0</td>
-              <td class="num" style="color:var(--green);font-weight:700">1,326 tok/s</td>
+              <td class="num" style="color:var(--green);font-weight:700">2,345 tok/s</td>
               <td class="num">1,406 tok/s</td>
-              <td class="num" style="color:var(--blue);font-weight:700">0.94×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">1.67×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr>
             <tr>
               <td style="font-family:var(--mono);font-weight:600">prefill_48k_warm</td>
               <td class="num">50,182</td>
               <td class="num">50,163</td>
-              <td class="num" style="color:var(--green);font-weight:700">71.1 ms TTFT</td>
+              <td class="num" style="color:var(--green);font-weight:700">49.7 ms TTFT</td>
               <td class="num">94.9 ms TTFT</td>
-              <td class="num" style="color:var(--blue);font-weight:700">1.33×</td>
+              <td class="num" style="color:var(--blue);font-weight:700">1.91×</td>
               <td><span class="badge b-done">PASS</span></td>
             </tr></tbody>
       </table>
@@ -271,7 +271,7 @@
 
   <div class="grid2">
     <div class="panel">
-      <h2>31-Task Category Breakdown (EXP-012 vs. llama.cpp MTP) <span>27/28 Core (96.4%) vs 26/28 (92.9%)</span></h2>
+      <h2>31-Task Category Breakdown (EXP-018 vs. llama.cpp MTP) <span>27/28 Core (96.4%) vs 26/28 (92.9%)</span></h2>
       <table>
         <thead>
           <tr><th>Category</th><th class="num">Metal 4</th><th class="num">Llama MTP</th><th class="num">M4 Decode</th><th class="num">Llama Decode</th><th class="num">Speedup</th></tr>
@@ -354,7 +354,7 @@
   </div>
 
   <div class="panel">
-    <h2>Completed Optimization Roadmap (Tracks 0 → F) <span>All 7 Tracks Verified &amp; Promoted</span></h2>
+    <h2>Completed Optimization Roadmap (Tracks 0 → G) <span>All 8 Tracks Verified &amp; Promoted</span></h2>
     <div class="tracks">
         <div class="track-card">
           <div class="track-top"><span class="t-id">Track 0</span><span class="badge b-done">COMPLETE</span></div>
@@ -379,22 +379,27 @@
         <div class="track-card">
           <div class="track-top"><span class="t-id">Track D</span><span class="badge b-done">COMPLETE</span></div>
           <div class="t-title">Metal 4.0 NAX Cold Prefill & 3-Tier Prefix Cache</div>
-          <div class="t-desc">mpp::tensor_ops::matmul2d NAX prefill (2,847 tok/s @ 1.2K, 1,816 @ 50.2K), 4×34.7MB rolling SSM checkpoints, 51–66 ms warm Turn-2 TTFT (6/6 PASS)</div>
+          <div class="t-desc">PF_MAX_B=2048/1024 NAX prefill + 2D conv1d + preloaded SSM + 8x-GQA FlashAttn (3,479 t/s @ 1.2K, 2,345 @ 50.2K) + 49ms warm Turn-2 TTFT (6/6 PASS)</div>
         </div>
         <div class="track-card">
           <div class="track-top"><span class="t-id">Track E</span><span class="badge b-done">COMPLETE</span></div>
           <div class="t-title">Native Metal 4.0 NAX Vision (mmproj-F16)</div>
-          <div class="t-desc">27-layer Qwen4-VL ViT + FP32 QKV + 2D Vision RoPE + split 64+16 NAX FlashAttn + 2×2 merger + 3D mRoPE + ImageIO + 8-slot image cache (48.5 ms, 2.69× TTFT, 6/6 PASS)</div>
+          <div class="t-desc">27-layer Qwen4-VL ViT + FP32 QKV + 2D Vision RoPE + split 64+16 NAX FlashAttn + 2×2 merger + 3D mRoPE + ImageIO + 8-slot image cache (338.9 ms mean TTFT = 2.85×, 6/6 PASS)</div>
         </div>
         <div class="track-card">
           <div class="track-top"><span class="t-id">Track F</span><span class="badge b-done">COMPLETE</span></div>
-          <div class="t-title">Unified Release, 150-Task Public Evals & CLI</div>
+          <div class="t-title">Unified Release & 150-Task Public Benchmarks</div>
           <div class="t-desc">Hybrid precision prefill (<=256 FP32 exact, >256/Vision NAX), 98% GSM8K, 86% HumanEval, 76% MMLU-Pro, wired as default in local-model CLI</div>
+        </div>
+        <div class="track-card">
+          <div class="track-top"><span class="t-id">Track G</span><span class="badge b-done">COMPLETE</span></div>
+          <div class="t-title">Round-2 Frontier Autoresearch (EXP-013 → EXP-018)</div>
+          <div class="t-desc">Tested MTP-3/4, confidence-gated tau, 64×128 vision, dynamic top-p MoE, and 3-bit WHT32-LM3; promoted lossless 2.18× 1.2K / 1.67× 50.2K NAX prefill, 49ms warm TTFT, 2.85× Vision TTFT, O(1) 64K PLD (264.3 t/s peak)</div>
         </div></div>
   </div>
 
   <div class="panel">
-    <h2>Experiment Ledger (results.tsv) <span>All 14 runs — promoted, kept, baseline, and discarded</span></h2>
+    <h2>Experiment Ledger (results.tsv) <span>All 20 runs — promoted, kept, baseline, and discarded</span></h2>
     <div style="overflow-x:auto;">
       <table id="expTable">
         <thead>
@@ -413,7 +418,7 @@
 </div>
 
 <script>
-const DATA = {"updated": "2026-12-07 08:18 ", "rows": [{"exp_id": "EXP-000", "timestamp": "2026-12-07", "track": "0", "engine": "llama.cpp b13043", "config": "UD-Q4_K_XL base (no MTP, --lazy-mode on, mmproj-F16)", "decode_tps": 81.8, "peak_tps": 84.3, "cold_prefill_tps": 1599.5, "warm_ttft_ms": 91.3, "vision_ms": 431.1, "core_acc": "6/6 canary", "vision_acc": "6/6", "degens": 0, "wall_s": 41.38, "status": "baseline", "notes": "Plain decode baseline on M5 Max (3,106 MB active/tok -> 254 GB/s = 47.5% DRAM peak); 10x target = 818 tok/s"}, {"exp_id": "EXP-001", "timestamp": "2026-12-07", "track": "0", "engine": "llama.cpp b13043", "config": "UD-Q4_K_XL + MTP depth 2 (--spec-type draft-mtp -n 2, mmproj-F16)", "decode_tps": 107.76, "peak_tps": 125.1, "cold_prefill_tps": 1599.5, "warm_ttft_ms": 91.3, "vision_ms": 431.1, "core_acc": "26/28 (92.9%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 168.55, "status": "baseline", "notes": "Full 31-task + 6-vision + 1K-50K prefill baseline (1,406 t/s @ 50K, 94.9ms warm); MTP adds 1.32x but re-reads 417MB LM head every draft step"}, {"exp_id": "EXP-002", "timestamp": "2026-12-07", "track": "A", "engine": "qwen4-metal4 v1", "config": "Standalone Metal 4 Q8A (B=1, lossless Q8_0 repack, zero deps)", "decode_tps": 81.89, "peak_tps": 104.2, "cold_prefill_tps": 0.0, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "3/3 exact parity", "vision_acc": "\u2014", "degens": 0, "wall_s": 0.0, "status": "kept", "notes": "Track A complete: 3/3 char-for-char exact greedy parity vs llama.cpp across 40L HC+PLE+DeltaNet+QSA+MoE; 333 GB/s at full 8-bit"}, {"exp_id": "EXP-003", "timestamp": "2026-12-07", "track": "B", "engine": "qwen4-metal4 v2", "config": "Symmetric 15-level Q4A backbone + Q8A LM (uchar4 unpack, 1-pass SSM, FP16 router)", "decode_tps": 114.61, "peak_tps": 141.57, "cold_prefill_tps": 0.0, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "23/28 (82.1%)", "vision_acc": "\u2014", "degens": 1, "wall_s": 271.83, "status": "discarded", "notes": "Symmetric 15-level Q4A regressed code_grid_k (degen loop) and logic_race; caught immediately by Day-0 31-task quality gate!"}, {"exp_id": "EXP-004", "timestamp": "2026-12-07", "track": "B", "engine": "qwen4-metal4 v4", "config": "Affine Q4_1 (half2 scale+min, gs=32) backbone + Q8A LM + 0-TG MoE down + 1-SG router", "decode_tps": 103.24, "peak_tps": 143.15, "cold_prefill_tps": 162.5, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 224.51, "status": "kept", "notes": "PERFECT 28/28 (100.0%) core + 31/31 total + 0 degens (beating llama.cpp 26/28)! Zero-overhead GPU audit hits 520 GB/s (97.3% peak) on DeltaNet & 499 GB/s on MoE gate+up!"}, {"exp_id": "EXP-005", "timestamp": "2026-12-07", "track": "C1", "engine": "qwen4-metal4 v5", "config": "Affine Q4_1 + 1-Bit Full-2048-Dim Vocab Shortlist LM (64MB bitplane popcount + Q8A verify 1024)", "decode_tps": 157.81, "peak_tps": 168.67, "cold_prefill_tps": 177.6, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "100% Top-16 recall", "vision_acc": "\u2014", "degens": 0, "wall_s": 0.0, "status": "kept", "notes": "Spectral discovery: Qwen4 LM head is flat/high-rank (SVD-256 = 44% recall -> abandoned); 1-bit full-2048-dim sign quant hits 100% Top-16 recall at 0.129 ms (513 GB/s, 7.0x faster LM head), pushing B=1 decode to 168.7 tok/s!"}, {"exp_id": "EXP-006", "timestamp": "2026-12-07", "track": "C2", "engine": "qwen4-metal4 v6", "config": "Affine Q4_1 + 1-bit LM + Fused Single-CB MTP-2 (blk.40) + N-gram Hybrid + 2D MoE Down (exact k=8)", "decode_tps": 187.9, "peak_tps": 260.42, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "27/28 (96.4%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 108.61, "status": "kept", "notes": "PROMOTED! Beats llama.cpp quality (27/28 vs 26/28, 0 degens) at 2.30x mean / 3.18x peak over base (260.4 t/s math, 251.5 t/s code, 100% exact parity)! 2-row FP32 unpack-once batch GEMV + 2D expert-parallel MoE down (521 GB/s gate+up, 395 GB/s down) + zero-copy GPU IQ4_NL tok_emb fusing commit+refresh+draft into 1 CB (1.26 ms)!"}, {"exp_id": "EXP-007a", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v6", "config": "SafeHighK k_verify=4 (4 routed + Shared Expert) + MTP-2 + N-gram", "decode_tps": 216.27, "peak_tps": 315.9, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "20/28 (71.4%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 133.52, "status": "discarded", "notes": "DISCARDED by Day-0 quality gate! Fixed k_verify=4 hits 315.9 tok/s peak but drops coding/logic accuracy to 20/28 and increases thinking verbosity (133.5s wall). Confirms all 6-8 routed experts carry essential knowledge."}, {"exp_id": "EXP-007b", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v6", "config": "SafeHighK k_verify=6 (6 routed + Shared Expert) + MTP-2 + N-gram", "decode_tps": 190.58, "peak_tps": 224.6, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "26/28 (92.9%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 119.02, "status": "discarded", "notes": "DISCARDED: k_verify=6 barely improves mean tok/s (+1.4%) because verify/draft mismatch lowers MTP acceptance, while slowing wall time (119s vs 108.6s) and dropping coding 5/6->4/6. Keep k=8 exact!"}, {"exp_id": "EXP-008a", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v7", "config": "Surgical WHT32-LM2 (gate+up, -50%) + WHT32-LM3 (down, -30%) Routed MoE (13.72 GB)", "decode_tps": 170.48, "peak_tps": 288.63, "cold_prefill_tps": 434.3, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "24/28 (85.7%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 148.58, "status": "discarded", "notes": "DISCARDED by Day-0 quality gate! WHT32-LM2/LM3 shrunk pack 22.4->13.7GB and hit 288.6 tok/s on math (verify -1.01ms, LM2 -1.53ms), but 2-bit MoE dropped core acc to 24/28 and lowered MTP draft/verify match on prose/code. Lesson: lossless Q4_1 k=8 maximizes both quality (27/28) and MTP acceptance!"}, {"exp_id": "EXP-009", "timestamp": "2026-12-07", "track": "C3", "engine": "qwen4-metal4 v8", "config": "Lossless Q4_1 + Unpack-Once HC/MoE + FP16 DeltaNet SSM (FP32 reg) + Multi-Len 4/3-gram + Single-CB MTP-2", "decode_tps": 200.57, "peak_tps": 255.4, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! PERFECT 28/28 (100.0%) core (30/31 total, 0 degens, 6/6 coding, 6/6 math, 8/8 high) \u2014 strictly beating llama.cpp (26/28) at 200.6 tok/s mean (219.8 coding, 255.4 peak, 102.5s wall vs 168.6s)! FP16 SSM halved SSM DRAM (0.346->0.182 ms B=1) with zero quality loss!"}, {"exp_id": "EXP-010", "timestamp": "2026-12-07", "track": "D", "engine": "qwen4-metal4 v9", "config": "Metal 4.0 NAX Cold Prefill (Adaptive B=1024/512, Fused HC-Up, 64-TG 2-Barrier DN SSM, NAX blk.40 MTP KV) + 3-Tier Exact Prefix Cache", "decode_tps": 200.57, "peak_tps": 255.4, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 51.4, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "6/6 prefill", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! 6/6 (100%) 1.2K-50.2K needle-in-a-haystack prefill gate + 64/64 exact greedy parity vs B=1! Cold prefill jumped 6.6x (434 -> 2,847 tok/s @ 1.2K, 2,287 @ 4.5K, 2,150 @ 16.9K, 1,816 @ 50.2K \u2014 beating llama.cpp 1.3x-1.8x across all lengths)! 3-tier exact prefix cache + incremental BPE cut warm Turn-2 TTFT to 51.4 ms (1.2K) and 66.0 ms (50.2K, 50,163 cached toks) vs llama.cpp 91.3-94.9 ms!"}, {"exp_id": "EXP-011", "timestamp": "2026-12-07", "track": "E", "engine": "qwen4-metal4 v10", "config": "Native Zero-Dep Metal 4.0 NAX Vision (27L ViT mmproj-F16, ImageIO, Coalesced NAX GEMM, HD=72 NAX FlashAttn, 3D mRoPE + Img Cache)", "decode_tps": 211.6, "peak_tps": 221.9, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 59.5, "vision_ms": 48.5, "core_acc": "28/28 (100.0%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! Native Metal 4.0 NAX Vision passes 6/6 (100%) on first try with exact ptoks parity (343..934)! Cold vision TTFT dropped 2.69x (967.0ms -> 359.8ms mean; 640x480: 48.5ms vision / 191.4ms TTFT vs 431.1ms; 1280x720: 161.5ms vision / 479.2ms TTFT vs 1,222.5ms)! Warm Turn-2 vision TTFT dropped 2.76x (164.5ms -> 59.5ms, 0.2ms img cache + 1044/1075 prefix cache) + 211.6 t/s multimodal decode!"}, {"exp_id": "EXP-012", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v11", "config": "Unified Release: Hybrid Precision Prefill (FP32 <=256 + Metal 4 NAX >256/Vision) + MTP-2 Refresh Fast-Path + 3-Tier Prefix Cache + Native NAX Vision", "decode_tps": 206.35, "peak_tps": 260.0, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 51.4, "vision_ms": 48.5, "core_acc": "27/28 (96.4%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 86.8, "status": "promoted", "notes": "FINAL PROMOTED UNIFIED ENGINE! 27/28 (96.4%) core (0 degens, beating llama.cpp 26/28) at 206.35 t/s mean / 260.0 peak / 86.8s wall (1.94x faster wall than llama.cpp MTP, 2.52x mean / 3.18x peak vs base)! 150-task public benchmarks (effort=low): GSM8K 49/50 (98.0% @ 192.3 t/s), HumanEval 43/50 (86.0% @ 217.2 t/s), MMLU-Pro 38/50 (76.0% @ 165.3 t/s)! Plus 6/6 Vision (48.5ms / 191.4ms TTFT) and 6/6 1.2K-50.2K Prefill (2,847 t/s cold, 51-66ms warm)!"}], "baseline_decode": 81.8, "mtp_decode": 107.76, "roofline_b1": 215.0};
+const DATA = {"updated": "2026-12-07 19:39 ", "rows": [{"exp_id": "EXP-000", "timestamp": "2026-12-07", "track": "0", "engine": "llama.cpp b13043", "config": "UD-Q4_K_XL base (no MTP, --lazy-mode on, mmproj-F16)", "decode_tps": 81.8, "peak_tps": 84.3, "cold_prefill_tps": 1599.5, "warm_ttft_ms": 91.3, "vision_ms": 431.1, "core_acc": "6/6 canary", "vision_acc": "6/6", "degens": 0, "wall_s": 41.38, "status": "baseline", "notes": "Plain decode baseline on M5 Max (3,106 MB active/tok -> 254 GB/s = 47.5% DRAM peak); 10x target = 818 tok/s"}, {"exp_id": "EXP-001", "timestamp": "2026-12-07", "track": "0", "engine": "llama.cpp b13043", "config": "UD-Q4_K_XL + MTP depth 2 (--spec-type draft-mtp -n 2, mmproj-F16)", "decode_tps": 107.76, "peak_tps": 125.1, "cold_prefill_tps": 1599.5, "warm_ttft_ms": 91.3, "vision_ms": 431.1, "core_acc": "26/28 (92.9%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 168.55, "status": "baseline", "notes": "Full 31-task + 6-vision + 1K-50K prefill baseline (1,406 t/s @ 50K, 94.9ms warm); MTP adds 1.32x but re-reads 417MB LM head every draft step"}, {"exp_id": "EXP-002", "timestamp": "2026-12-07", "track": "A", "engine": "qwen4-metal4 v1", "config": "Standalone Metal 4 Q8A (B=1, lossless Q8_0 repack, zero deps)", "decode_tps": 81.89, "peak_tps": 104.2, "cold_prefill_tps": 0.0, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "3/3 exact parity", "vision_acc": "\u2014", "degens": 0, "wall_s": 0.0, "status": "kept", "notes": "Track A complete: 3/3 char-for-char exact greedy parity vs llama.cpp across 40L HC+PLE+DeltaNet+QSA+MoE; 333 GB/s at full 8-bit"}, {"exp_id": "EXP-003", "timestamp": "2026-12-07", "track": "B", "engine": "qwen4-metal4 v2", "config": "Symmetric 15-level Q4A backbone + Q8A LM (uchar4 unpack, 1-pass SSM, FP16 router)", "decode_tps": 114.61, "peak_tps": 141.57, "cold_prefill_tps": 0.0, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "23/28 (82.1%)", "vision_acc": "\u2014", "degens": 1, "wall_s": 271.83, "status": "discarded", "notes": "Symmetric 15-level Q4A regressed code_grid_k (degen loop) and logic_race; caught immediately by Day-0 31-task quality gate!"}, {"exp_id": "EXP-004", "timestamp": "2026-12-07", "track": "B", "engine": "qwen4-metal4 v4", "config": "Affine Q4_1 (half2 scale+min, gs=32) backbone + Q8A LM + 0-TG MoE down + 1-SG router", "decode_tps": 103.24, "peak_tps": 143.15, "cold_prefill_tps": 162.5, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 224.51, "status": "kept", "notes": "PERFECT 28/28 (100.0%) core + 31/31 total + 0 degens (beating llama.cpp 26/28)! Zero-overhead GPU audit hits 520 GB/s (97.3% peak) on DeltaNet & 499 GB/s on MoE gate+up!"}, {"exp_id": "EXP-005", "timestamp": "2026-12-07", "track": "C1", "engine": "qwen4-metal4 v5", "config": "Affine Q4_1 + 1-Bit Full-2048-Dim Vocab Shortlist LM (64MB bitplane popcount + Q8A verify 1024)", "decode_tps": 157.81, "peak_tps": 168.67, "cold_prefill_tps": 177.6, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "100% Top-16 recall", "vision_acc": "\u2014", "degens": 0, "wall_s": 0.0, "status": "kept", "notes": "Spectral discovery: Qwen4 LM head is flat/high-rank (SVD-256 = 44% recall -> abandoned); 1-bit full-2048-dim sign quant hits 100% Top-16 recall at 0.129 ms (513 GB/s, 7.0x faster LM head), pushing B=1 decode to 168.7 tok/s!"}, {"exp_id": "EXP-006", "timestamp": "2026-12-07", "track": "C2", "engine": "qwen4-metal4 v6", "config": "Affine Q4_1 + 1-bit LM + Fused Single-CB MTP-2 (blk.40) + N-gram Hybrid + 2D MoE Down (exact k=8)", "decode_tps": 187.9, "peak_tps": 260.42, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "27/28 (96.4%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 108.61, "status": "kept", "notes": "PROMOTED! Beats llama.cpp quality (27/28 vs 26/28, 0 degens) at 2.30x mean / 3.18x peak over base (260.4 t/s math, 251.5 t/s code, 100% exact parity)! 2-row FP32 unpack-once batch GEMV + 2D expert-parallel MoE down (521 GB/s gate+up, 395 GB/s down) + zero-copy GPU IQ4_NL tok_emb fusing commit+refresh+draft into 1 CB (1.26 ms)!"}, {"exp_id": "EXP-007a", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v6", "config": "SafeHighK k_verify=4 (4 routed + Shared Expert) + MTP-2 + N-gram", "decode_tps": 216.27, "peak_tps": 315.9, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "20/28 (71.4%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 133.52, "status": "discarded", "notes": "DISCARDED by Day-0 quality gate! Fixed k_verify=4 hits 315.9 tok/s peak but drops coding/logic accuracy to 20/28 and increases thinking verbosity (133.5s wall). Confirms all 6-8 routed experts carry essential knowledge."}, {"exp_id": "EXP-007b", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v6", "config": "SafeHighK k_verify=6 (6 routed + Shared Expert) + MTP-2 + N-gram", "decode_tps": 190.58, "peak_tps": 224.6, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "26/28 (92.9%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 119.02, "status": "discarded", "notes": "DISCARDED: k_verify=6 barely improves mean tok/s (+1.4%) because verify/draft mismatch lowers MTP acceptance, while slowing wall time (119s vs 108.6s) and dropping coding 5/6->4/6. Keep k=8 exact!"}, {"exp_id": "EXP-008a", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v7", "config": "Surgical WHT32-LM2 (gate+up, -50%) + WHT32-LM3 (down, -30%) Routed MoE (13.72 GB)", "decode_tps": 170.48, "peak_tps": 288.63, "cold_prefill_tps": 434.3, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "24/28 (85.7%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 148.58, "status": "discarded", "notes": "DISCARDED by Day-0 quality gate! WHT32-LM2/LM3 shrunk pack 22.4->13.7GB and hit 288.6 tok/s on math (verify -1.01ms, LM2 -1.53ms), but 2-bit MoE dropped core acc to 24/28 and lowered MTP draft/verify match on prose/code. Lesson: lossless Q4_1 k=8 maximizes both quality (27/28) and MTP acceptance!"}, {"exp_id": "EXP-009", "timestamp": "2026-12-07", "track": "C3", "engine": "qwen4-metal4 v8", "config": "Lossless Q4_1 + Unpack-Once HC/MoE + FP16 DeltaNet SSM (FP32 reg) + Multi-Len 4/3-gram + Single-CB MTP-2", "decode_tps": 200.57, "peak_tps": 255.4, "cold_prefill_tps": 434.1, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! PERFECT 28/28 (100.0%) core (30/31 total, 0 degens, 6/6 coding, 6/6 math, 8/8 high) \u2014 strictly beating llama.cpp (26/28) at 200.6 tok/s mean (219.8 coding, 255.4 peak, 102.5s wall vs 168.6s)! FP16 SSM halved SSM DRAM (0.346->0.182 ms B=1) with zero quality loss!"}, {"exp_id": "EXP-010", "timestamp": "2026-12-07", "track": "D", "engine": "qwen4-metal4 v9", "config": "Metal 4.0 NAX Cold Prefill (Adaptive B=1024/512, Fused HC-Up, 64-TG 2-Barrier DN SSM, NAX blk.40 MTP KV) + 3-Tier Exact Prefix Cache", "decode_tps": 200.57, "peak_tps": 255.4, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 51.4, "vision_ms": 0.0, "core_acc": "28/28 (100.0%)", "vision_acc": "6/6 prefill", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! 6/6 (100%) 1.2K-50.2K needle-in-a-haystack prefill gate + 64/64 exact greedy parity vs B=1! Cold prefill jumped 6.6x (434 -> 2,847 tok/s @ 1.2K, 2,287 @ 4.5K, 2,150 @ 16.9K, 1,816 @ 50.2K \u2014 beating llama.cpp 1.3x-1.8x across all lengths)! 3-tier exact prefix cache + incremental BPE cut warm Turn-2 TTFT to 51.4 ms (1.2K) and 66.0 ms (50.2K, 50,163 cached toks) vs llama.cpp 91.3-94.9 ms!"}, {"exp_id": "EXP-011", "timestamp": "2026-12-07", "track": "E", "engine": "qwen4-metal4 v10", "config": "Native Zero-Dep Metal 4.0 NAX Vision (27L ViT mmproj-F16, ImageIO, Coalesced NAX GEMM, HD=72 NAX FlashAttn, 3D mRoPE + Img Cache)", "decode_tps": 211.6, "peak_tps": 221.9, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 59.5, "vision_ms": 48.5, "core_acc": "28/28 (100.0%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 102.48, "status": "kept", "notes": "PROMOTED! Native Metal 4.0 NAX Vision passes 6/6 (100%) on first try with exact ptoks parity (343..934)! Cold vision TTFT dropped 2.69x (967.0ms -> 359.8ms mean; 640x480: 48.5ms vision / 191.4ms TTFT vs 431.1ms; 1280x720: 161.5ms vision / 479.2ms TTFT vs 1,222.5ms)! Warm Turn-2 vision TTFT dropped 2.76x (164.5ms -> 59.5ms, 0.2ms img cache + 1044/1075 prefix cache) + 211.6 t/s multimodal decode!"}, {"exp_id": "EXP-012", "timestamp": "2026-12-07", "track": "F", "engine": "qwen4-metal4 v11", "config": "Unified Release: Hybrid Precision Prefill (FP32 <=256 + Metal 4 NAX >256/Vision) + MTP-2 Refresh Fast-Path + 3-Tier Prefix Cache + Native NAX Vision", "decode_tps": 206.35, "peak_tps": 260.0, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 51.4, "vision_ms": 48.5, "core_acc": "27/28 (96.4%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 86.8, "status": "kept", "notes": "First Unified Release: 27/28 (96.4%) core (0 degens) at 206.35 t/s mean / 260.0 peak / 86.8s wall; 150-task public benchmarks: GSM8K 49/50 (98.0%), HumanEval 43/50 (86.0%), MMLU-Pro 38/50 (76.0%)."}, {"exp_id": "EXP-013", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12a", "config": "Low-TG (33-TG) HC/Router + 4-Row MoE Down + Linear MTP-3/4 Rollout Ablation", "decode_tps": 184.21, "peak_tps": 202.55, "cold_prefill_tps": 2847.2, "warm_ttft_ms": 51.4, "vision_ms": 48.5, "core_acc": "\u2014", "vision_acc": "\u2014", "degens": 0, "wall_s": 0.0, "status": "discarded", "notes": "DISCARDED by profiler: 33-TG HC/router underutilized 40-core M5 Max (HC mix 1.33->1.80ms); linear MTP-3/4 depth decay hit cliff at d2=5-7%, d3=0% (184/151 t/s vs 202.6 t/s MTP-2)."}, {"exp_id": "EXP-014", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12b", "config": "Confidence-Gated Adaptive MTP tau=(1.5, 1.25) + O(1) Hash PLD + FP16 xn_h NAX", "decode_tps": 202.9, "peak_tps": 241.8, "cold_prefill_tps": 3479.0, "warm_ttft_ms": 49.0, "vision_ms": 47.4, "core_acc": "26/28 (92.9%)", "vision_acc": "4/6", "degens": 0, "wall_s": 97.21, "status": "discarded", "notes": "PARTIAL: tau=(1.5,1.25) sped up plain prose +9% (187.8->204.6 t/s) but hurt 31-task reasoning wall (97.2s vs 86.8s) & FP16 xn_h shifted 1 vision space; kept tau as optional --tau0/--tau1 (default 0) and reverted xn to FP32."}, {"exp_id": "EXP-015", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12c", "config": "Vision 64x128 Zero-SMEM Direct-cT NAX Tile", "decode_tps": 196.7, "peak_tps": 205.6, "cold_prefill_tps": 3479.0, "warm_ttft_ms": 49.0, "vision_ms": 54.9, "core_acc": "\u2014", "vision_acc": "4/6", "degens": 0, "wall_s": 0.0, "status": "discarded", "notes": "DISCARDED: uncoalesced direct cT scatter stores slower than 64x64 coalesced SMEM epilogue on 640x480 (54.9ms vs 47.4-49.5ms)."}, {"exp_id": "EXP-016", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12d", "config": "Dynamic Probability-Mass top-p MoE (p=0.85, k_min=4, aligned target + blk.40 MTP)", "decode_tps": 218.17, "peak_tps": 267.6, "cold_prefill_tps": 3479.0, "warm_ttft_ms": 49.0, "vision_ms": 49.5, "core_acc": "25/28 (89.3%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 96.06, "status": "discarded", "notes": "DISCARDED by Day-0 quality gate: hit 218.2 t/s mean / 267.6 peak (0 degens), but dropped core acc 1 task below gate (25/28) and slowed wall (96.1s). p=0.90 kmin=5 (EXP-016b) scored 25/28 @ 196.0 t/s (108.9s)."}, {"exp_id": "EXP-017", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12e", "config": "Uniform 3-Bit Hadamard Lloyd-Max Routed MoE (WHT32-LM3, exact k=8)", "decode_tps": 231.52, "peak_tps": 238.0, "cold_prefill_tps": 0.0, "warm_ttft_ms": 0.0, "vision_ms": 0.0, "core_acc": "19/28 (67.9%)", "vision_acc": "\u2014", "degens": 0, "wall_s": 111.08, "status": "discarded", "notes": "DISCARDED: WHT32 overhead + MTP drift made 3-bit MoE slower than lossless Q4_1 even on short prompts (math 202 vs 211 t/s, logic 183 vs 201 t/s) and incompatible with Q4_1 NAX prefill on long_ctx."}, {"exp_id": "EXP-018", "timestamp": "2026-12-07", "track": "G", "engine": "qwen4-metal4 v12", "config": "PROMOTED Lossless v12: PF_MAX_B=2048/1024 + 2D-Parallel Conv1d + Preloaded SSM + 8x-GQA-Shared QSA FlashAttn + O(1) 64K Hash PLD + NAX Warmup", "decode_tps": 202.56, "peak_tps": 264.3, "cold_prefill_tps": 3479.0, "warm_ttft_ms": 49.0, "vision_ms": 49.5, "core_acc": "27/28 (96.4%)", "vision_acc": "6/6 (100%)", "degens": 0, "wall_s": 88.11, "status": "promoted", "notes": "FINAL PROMOTED CHAMPION! Pure lossless Q4_1 + MTP-2 + O(1) 64K PLD + upgraded NAX prefill: 3,479 t/s 1.2K cold (2.18x llama.cpp, 3,636 CLI!), 2,661 @ 4.5K (1.81x), 2,513 @ 16.9K (1.75x), 2,345 @ 50.2K (1.67x, 21.4s vs 35.7s!), 49.0-49.7ms warm Turn-2 TTFT (1.91x!), 338.9ms mean cold Vision TTFT (2.85x, 6/6!), 27/28 (96.4%) core (0 degens), 264.3 t/s lossless peak (3.23x base)!"}], "baseline_decode": 81.8, "mtp_decode": 107.76, "roofline_b1": 215.0};
 
 function parseAcc(s) {
   if (!s || !s.includes('/')) return null;

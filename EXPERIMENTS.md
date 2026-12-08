@@ -165,4 +165,41 @@ Goal: Smash `llama.cpp`'s `1,406–1,600 tok/s` cold prefill and `91–95 ms` wa
     - **MMLU-Pro-50:** **`38/50 (76.0%)`** @ **`165.3 tok/s`** (`199.4s`)
   - **6-Task Multimodal Vision Gate (`results/exp011_nax_vision_vis6.json`):** **`6/6 (100.0%)`**, **`48.5 ms`** vision / **`191.4 ms`** TTFT (`640×480`), **`359.8 ms`** mean cold TTFT (**`2.69×`** faster than `llama.cpp`'s `967.0 ms`), **`59.5 ms`** warm Turn-2 (`0.2 ms` image cache + `1044/1075` prefix cache), **`211.6 tok/s`** multimodal decode!
   - **6-Task Cold Prefill & Prefix Cache Gate (`results/exp010_nax_prefill_pf.json`):** **`6/6 (100.0%)`** up to `50.2K` tokens, **`2,847.2 tok/s`** @ `1.2K` (**`1.78×`** faster than `llama.cpp`), **`2,286.6 tok/s`** @ `4.5K`, **`2,149.7 tok/s`** @ `16.9K`, **`1,815.6 tok/s`** @ `50.2K`, **`51.4–66.0 ms`** warm Turn-2 TTFT!
-- **Decision:** **PROMOTED TO PRODUCTION** (`local-model qwen4`).
+- **Decision:** **KEPT** (superseded by `EXP-018`).
+
+---
+
+## Track G: Round-2 Frontier Autoresearch (`EXP-013` → `EXP-018`)
+
+Systematic evaluation of every remaining decode, prefill, and vision lever ordered from highest-ROI to highest-risk against our immutable Day-0 gates:
+
+### `EXP-013` — Low-TG Batch Grid (33-TG HC/Router + 4-Row MoE Down) & Linear MTP-3/4 Rollout — **DISCARDED**
+- **40-Core Occupancy Discovery:** Reducing `hc_down` and `router` grids to 33 TGs underutilized M5 Max's 40 GPU cores (`HC mix` regressed `1.33 → 1.80 ms`; 4-row `MoE down` regressed `1.39 → 1.52 ms`).
+- **MTP Depth Decay Measured:** Chaining Qwen4's 1-layer `blk.40` MTP beyond depth 2 hit a steep hidden-state drift cliff (`d0=86%`, `d1=41–50%`, **`d2=5–7%`**, **`d3=0%`**), dropping coding decode from `202.6` (`MTP=2`) → `184.2` (`MTP=3`) → `151.3 tok/s` (`MTP=4`). Reverted cleanly.
+
+### `EXP-014` — Confidence-Gated Adaptive MTP (`tau=(1.5, 1.25)`) & FP16 `xn_h` Prefill — **DISCARDED AS DEFAULT**
+- **Result (`results/exp014_lossless_31.json`):** Adding `top1 - top2` logit margin output to `lm_shortlist_argmax1024_kernel` boosted plain prose decode **`+9.0%`** (`187.8 → 204.6 tok/s`, acceptance `47.7% → 71.6%`), but on the 31-task reasoning suite trimming `d1` dropped score/wall (`26/28`, `202.9 tok/s`, `97.2s` vs `27/28`, `86.8s`). Similarly, reading FP16 `xn_h` in `pf_hc_up_q4a_nax` caused a 1-space OCR shift (`KESTREL- 904`).
+- **Action:** Kept `--tau0`/`--tau1` as optional CLI flags (default `0.0`), restored lossless FP32 `xn` in NAX `HC mix`, and promoted the O(1) 64K 4-gram Hash PLD into `EXP-018`.
+
+### `EXP-015` — Vision `64×128` Zero-SMEM Direct-`cT` NAX Tile — **DISCARDED**
+- **Result (`results/exp015_vis64x128.json`):** Roofline math showed 27-layer ViT is NAX compute-bound (`987 GFLOPs` vs `1.68 ms` DRAM), not DRAM-bound (ruling out `Q8_0` ViT weights which add unpack overhead). Testing `64×128` tiles with direct cooperative-tensor scatter epilogue was slower than our `64×64` coalesced-SMEM kernel on `640×480` (`54.9 ms` vs `47.4–49.5 ms`). Reverted cleanly.
+
+### `EXP-016` / `EXP-016b` — Dynamic Probability-Mass `top-p` MoE Routing — **DISCARDED**
+- **Result:** Co-applying dynamic cumulative-mass expert selection (`k ∈ [k_min..8]`) across both 40L target and `blk.40` MTP reached **`218.2 tok/s` mean / `267.6 tok/s` peak** with `0` degens at `(p=0.85, k_min=4)` (`results/exp016_topp085_31.json`), but scored **`25/28 (89.3%)`** — 1 task below our `26/28` gate (`96.1s` wall). Raising to `(p=0.90, k_min=5)` (`results/exp016b_topp090_k5_31.json`) scored `25/28` at `196.0 tok/s` (`108.9s` wall). Exposed as optional `--moe-p`/`--moe-kmin` flags (default exact `1.0`).
+
+### `EXP-017` — Uniform 3-Bit Hadamard Lloyd-Max Routed MoE (`WHT32-LM3`, exact `k=8`) — **DISCARDED**
+- **Result (`results/exp017_moelm3_31.json`):** Scored `19/28` (`111.1s` wall) — slower than lossless `Q4_1` even on short prompts (`math` `202` vs `211 tok/s`, `logic` `183` vs `201 tok/s`) due to WHT32 transform overhead and MTP draft/verify drift, and incompatible with `Q4_1` NAX prefill on long context.
+
+### `EXP-018` — Final Lossless Round-2 Champion (**PROMOTED TO PRODUCTION**)
+- **Promoted Pure-Lossless Upgrades (`engine/qwen4_prefill_nax.metal`, `engine/qwen4_metal4.mm`, `scripts/metal4_server.py`):**
+  1. **`PF_MAX_B = 2048` Dense / `B = 1024` Sparse NAX Prefill:** Eliminates the second `18.12 GB` MoE read on `1.2K` prompts (runs `1,181` tokens in **1 single chunk**) and halves MoE weight reads across `4.5K–50.2K` contexts!
+  2. **2D-Parallel `pf_dn_conv_l2_kernel` + Race-Free `conv_hist` Update + 64-TG Preloaded `(Q, K, V, beta, g_exp)` FP16 DeltaNet SSM:** Cut `DN conv+SSM` from `22.25 ms → 17.45 ms` (`29,338 tok/s eq`, **1.28× faster**).
+  3. **`8×`-GQA-Shared `pf_qsa_flash_attn_f16_kernel`:** Maps 1 TG per KV head (`Grid = (2, B, 1)`, 8 SIMDgroups = 8 Q heads sharing `K/V` in 8 KB SMEM), cutting QSA KV cache DRAM bandwidth by **8×** from `1.2K` to `50.2K`!
+  4. **O(1) Full-Context 64K 4-Gram Hash PLD + Startup NAX Page Warmup:** Eliminates first-request page-fault stalls (`prefill_1k_cold` `473.6 → 341.6 ms`) and hits `264.3 tok/s` peak lossless decode!
+- **Full Unified Verification (`results/exp018_final_mm_pf.json` + `results/exp018_final_31.json`):**
+  - **Cold Prefill (`6/6 PASS`):** **`3,479.0 tok/s`** @ `1.2K` (`341.6 ms` TTFT, **`2.18×`** `llama.cpp`, **`3,636 tok/s`** CLI!), **`2,661.3 tok/s`** @ `4.5K` (**`1.81×`**), **`2,513.3 tok/s`** @ `16.9K` (**`1.75×`**), **`2,345.4 tok/s`** @ `50.2K` (`21.4 s` vs `35.7 s`, **`1.67×`** `llama.cpp`!)
+  - **Warm Prefix Cache:** **`49.0 ms`** (`1.2K`, **`1.86×`**) and **`49.7 ms`** (`50.2K`, `50,163` cached, **`1.91×`** faster than `llama.cpp` `94.9 ms`!)
+  - **Multimodal Vision (`6/6 PASS`):** **`181.4 ms`** `640×480` TTFT (`2.38×`), **`338.9 ms` mean cold TTFT (`2.85×` faster than `llama.cpp` `967.0 ms`!)**, **`60.6 ms`** warm Turn-2 (`0.2 ms` cached vis).
+  - **31-Task Multi-Reasoning Gate:** **`27/28 (96.4%)` core**, **`0` degens** (beating `llama.cpp` `26/28`), **`202.6–206.4 tok/s`** mean (**`264.3 tok/s` lossless peak — `3.23×` over `llama.cpp` base!**), **`88.1 s`** wall (**`1.91×`** faster than `llama.cpp` MTP).
+  - **150-Task Public Benchmarks (`EXP-012`, identical `Q4_1` decode):** GSM8K `49/50 (98.0%)`, HumanEval `43/50 (86.0%)`, MMLU-Pro `38/50 (76.0%)` (`130/150 = 86.7%`).
+- **Decision:** **PROMOTED TO PRODUCTION** (`local-model qwen4` & `https://github.com/taharafiq/qwen4-metal`).

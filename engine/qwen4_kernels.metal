@@ -1522,26 +1522,38 @@ kernel void lm_shortlist_argmax1024_kernel(
         uint sid [[simdgroup_index_in_threadgroup]],
         uint lid [[thread_index_in_simdgroup]]) {
     threadgroup float s_v[8];
+    threadgroup float s_v2[8];
     threadgroup uint  s_i[8];
 
-    float bv = -1e30f;
+    float bv = -1e30f, bv2 = -1e30f;
     uint  bi = 0;
     #pragma unroll
     for (uint k = 0; k < 4; ++k) {
         uint idx = k * 256 + tid;
         float v = cand_logits[idx];
-        if (v > bv) { bv = v; bi = cand_ids[idx]; }
+        if (v > bv) { bv2 = bv; bv = v; bi = cand_ids[idx]; }
+        else if (v > bv2) { bv2 = v; }
     }
     float smx = simd_max(bv);
     uint match = (bv == smx) ? bi : 0xFFFFFFFFu;
     uint bidx = simd_min(match);
-    if (lid == 0) { s_v[sid] = smx; s_i[sid] = bidx; }
+    // Exclude the single winning thread's top-1 to get exact SIMDgroup second-best logit
+    bool is_win = (bv == smx && bi == bidx);
+    float cand2 = is_win ? bv2 : bv;
+    float smx2 = simd_max(cand2);
+    if (lid == 0) { s_v[sid] = smx; s_v2[sid] = smx2; s_i[sid] = bidx; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float fv = s_v[0]; uint fi = s_i[0];
+        float fv = s_v[0], fv2 = s_v2[0]; uint fi = s_i[0];
         for (int i = 1; i < 8; ++i) {
-            if (s_v[i] > fv || (s_v[i] == fv && s_i[i] < fi)) { fv = s_v[i]; fi = s_i[i]; }
+            if (s_v[i] > fv || (s_v[i] == fv && s_i[i] < fi)) {
+                fv2 = max(fv, s_v2[i]);
+                fv = s_v[i]; fi = s_i[i];
+            } else {
+                fv2 = max(fv2, s_v[i]);
+            }
         }
-        out_tok[0] = fi;
+        out_tok[0]  = fi;
+        out_tok[16] = as_type<uint>(fv - fv2); // exact top1 - top2 logit margin!
     }
 }

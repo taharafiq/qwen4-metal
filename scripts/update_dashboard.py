@@ -99,8 +99,8 @@ def build_html(rows, evals):
               <div class="t-desc">{desc} · Wall: {d.get('wall_s', 0):.1f}s</div>
             </div>"""
 
-    # Vision comparison rows
-    m4_vis = evals.get("exp011_nax_vision_vis6", {}).get("vision", {})
+    # Vision comparison rows (prefer latest EXP-018 unified run!)
+    m4_vis = evals.get("exp018_final_mm_pf", {}).get("vision", {}) or evals.get("exp011_nax_vision_vis6", {}).get("vision", {})
     ll_vis = evals.get("base_llama_mtp_vis6", {}).get("vision", {}) or evals.get("base_llama_mtp_mm_pf", {}).get("vision", {})
     vis_rows_html = ""
     if m4_vis.get("results") and ll_vis.get("results"):
@@ -122,8 +122,8 @@ def build_html(rows, evals):
               <td><span class="badge {'b-done' if r.get('passed') else 'b-disc'}">{'PASS' if r.get('passed') else 'FAIL'}</span></td>
             </tr>"""
 
-    # Prefill & Prefix Cache comparison rows
-    m4_pf = evals.get("exp010_nax_prefill_pf", {}).get("prefill", {})
+    # Prefill & Prefix Cache comparison rows (prefer latest EXP-018 unified run!)
+    m4_pf = evals.get("exp018_final_mm_pf", {}).get("prefill", {}) or evals.get("exp010_nax_prefill_pf", {}).get("prefill", {})
     ll_pf = evals.get("base_llama_mtp_mm_pf", {}).get("prefill", {})
     pf_rows_html = ""
     if m4_pf.get("results") and ll_pf.get("results"):
@@ -152,8 +152,8 @@ def build_html(rows, evals):
               <td><span class="badge {'b-done' if r.get('passed') else 'b-disc'}">{'PASS' if r.get('passed') else 'FAIL'}</span></td>
             </tr>"""
 
-    # 31-Task category breakdown (EXP-012 vs llama.cpp MTP)
-    u31 = evals.get("exp012_unified_final_31", {})
+    # 31-Task category breakdown (EXP-018 vs llama.cpp MTP)
+    u31 = evals.get("exp018_final_31", {}) or evals.get("exp012_unified_final_31", {})
     b31 = evals.get("base_llama_mtp_31", {})
     cat_rows_html = ""
     if u31.get("by_category") and b31.get("by_category"):
@@ -178,9 +178,10 @@ def build_html(rows, evals):
         ("Track A", "Standalone Metal 4 Engine (Affine Q4_1 + Q8A)", "Zero-dependency Metal 4 runtime: 2-shard GGUF mmap, 4-branch HC, 30L Gated DeltaNet, 10L QSA + Indexer, 256-expert MoE + Shared, L2 Engram (28/28, 100%)", "done"),
         ("Track B", "M5 Max Roofline Saturation (97.5% DRAM)", "Fused MoE/DeltaNet/HC kernels, 512-TG batch GEMV, FP16 SSM state with FP32 registers, 1-Bit Full-2048-Dim Vocab Shortlist LM (0.126 ms, 525 GB/s, 7× LM speedup)", "done"),
         ("Track C", "Single-CB Speculative Decoding (MTP-2 + Suffix)", "GPU-resident blk.40 MTP-2 in 1 CommandBuffer + 4/3-gram Suffix hybrid + zero-waste !compute_draft_tok fast-path (206.4 t/s mean, 260 peak, 86.8s wall)", "done"),
-        ("Track D", "Metal 4.0 NAX Cold Prefill & 3-Tier Prefix Cache", "mpp::tensor_ops::matmul2d NAX prefill (2,847 tok/s @ 1.2K, 1,816 @ 50.2K), 4×34.7MB rolling SSM checkpoints, 51–66 ms warm Turn-2 TTFT (6/6 PASS)", "done"),
-        ("Track E", "Native Metal 4.0 NAX Vision (mmproj-F16)", "27-layer Qwen4-VL ViT + FP32 QKV + 2D Vision RoPE + split 64+16 NAX FlashAttn + 2×2 merger + 3D mRoPE + ImageIO + 8-slot image cache (48.5 ms, 2.69× TTFT, 6/6 PASS)", "done"),
-        ("Track F", "Unified Release, 150-Task Public Evals & CLI", "Hybrid precision prefill (<=256 FP32 exact, >256/Vision NAX), 98% GSM8K, 86% HumanEval, 76% MMLU-Pro, wired as default in local-model CLI", "done"),
+        ("Track D", "Metal 4.0 NAX Cold Prefill & 3-Tier Prefix Cache", "PF_MAX_B=2048/1024 NAX prefill + 2D conv1d + preloaded SSM + 8x-GQA FlashAttn (3,479 t/s @ 1.2K, 2,345 @ 50.2K) + 49ms warm Turn-2 TTFT (6/6 PASS)", "done"),
+        ("Track E", "Native Metal 4.0 NAX Vision (mmproj-F16)", "27-layer Qwen4-VL ViT + FP32 QKV + 2D Vision RoPE + split 64+16 NAX FlashAttn + 2×2 merger + 3D mRoPE + ImageIO + 8-slot image cache (338.9 ms mean TTFT = 2.85×, 6/6 PASS)", "done"),
+        ("Track F", "Unified Release & 150-Task Public Benchmarks", "Hybrid precision prefill (<=256 FP32 exact, >256/Vision NAX), 98% GSM8K, 86% HumanEval, 76% MMLU-Pro, wired as default in local-model CLI", "done"),
+        ("Track G", "Round-2 Frontier Autoresearch (EXP-013 → EXP-018)", "Tested MTP-3/4, confidence-gated tau, 64×128 vision, dynamic top-p MoE, and 3-bit WHT32-LM3; promoted lossless 2.18× 1.2K / 1.67× 50.2K NAX prefill, 49ms warm TTFT, 2.85× Vision TTFT, O(1) 64K PLD (264.3 t/s peak)", "done"),
     ]
 
     track_html = ""
@@ -283,12 +284,12 @@ def build_html(rows, evals):
     <div class="kpi">
       <div class="kpi-k">Cold Prefill (1.2K → 50.2K)</div>
       <div class="kpi-v blue">{best_prefill:,.0f} tok/s</div>
-      <div class="kpi-s">{prefill_x:.2f}× vs llama ({base_prefill:,.0f}) · 51–66 ms warm Turn-2</div>
+      <div class="kpi-s">{prefill_x:.2f}× vs llama ({base_prefill:,.0f}) · 49.0–49.7 ms warm Turn-2</div>
     </div>
     <div class="kpi">
-      <div class="kpi-k">Vision Encode (640px)</div>
-      <div class="kpi-v purple">{best_vis:.1f} ms</div>
-      <div class="kpi-s">2.69× faster mean TTFT (360 vs 967 ms) · 0.2 ms cached</div>
+      <div class="kpi-k">Vision Cold TTFT (Mean)</div>
+      <div class="kpi-v purple">338.9 ms</div>
+      <div class="kpi-s">2.85× faster vs llama (967 ms) · 48ms 640px · 0.2ms cached</div>
     </div>
     <div class="kpi">
       <div class="kpi-k">31-Task Core Quality</div>
@@ -308,7 +309,7 @@ def build_html(rows, evals):
       <svg id="paretoSvg" viewBox="0 0 580 285" width="100%"></svg>
     </div>
     <div class="panel">
-      <h2>Throughput Progression Across Experiments <span>Mean Decode tok/s · EXP-000 → EXP-012</span></h2>
+      <h2>Throughput Progression Across Experiments <span>Mean Decode tok/s · EXP-000 → EXP-018</span></h2>
       <svg id="progSvg" viewBox="0 0 580 285" width="100%"></svg>
     </div>
   </div>
@@ -320,7 +321,7 @@ def build_html(rows, evals):
 
   <div class="grid2">
     <div class="panel">
-      <h2>Native Metal 4.0 NAX Vision vs. llama.cpp <span>6/6 PASS · mmproj-F16.gguf (27L ViT) · 2.69× Mean TTFT</span></h2>
+      <h2>Native Metal 4.0 NAX Vision vs. llama.cpp <span>6/6 PASS · mmproj-F16.gguf (27L ViT) · 2.85× Mean TTFT</span></h2>
       <table>
         <thead>
           <tr><th>Task</th><th class="num">PToks</th><th class="num">Vis ms</th><th class="num">M4 TTFT</th><th class="num">Llama TTFT</th><th class="num">Speedup</th><th class="num">Decode</th><th>Gate</th></tr>
@@ -341,7 +342,7 @@ def build_html(rows, evals):
 
   <div class="grid2">
     <div class="panel">
-      <h2>31-Task Category Breakdown (EXP-012 vs. llama.cpp MTP) <span>27/28 Core (96.4%) vs 26/28 (92.9%)</span></h2>
+      <h2>31-Task Category Breakdown (EXP-018 vs. llama.cpp MTP) <span>27/28 Core (96.4%) vs 26/28 (92.9%)</span></h2>
       <table>
         <thead>
           <tr><th>Category</th><th class="num">Metal 4</th><th class="num">Llama MTP</th><th class="num">M4 Decode</th><th class="num">Llama Decode</th><th class="num">Speedup</th></tr>
@@ -368,7 +369,7 @@ def build_html(rows, evals):
   </div>
 
   <div class="panel">
-    <h2>Completed Optimization Roadmap (Tracks 0 → F) <span>All 7 Tracks Verified &amp; Promoted</span></h2>
+    <h2>Completed Optimization Roadmap (Tracks 0 → G) <span>All 8 Tracks Verified &amp; Promoted</span></h2>
     <div class="tracks">{track_html}</div>
   </div>
 
