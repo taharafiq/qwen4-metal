@@ -856,10 +856,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                 effort = "off"
 
             max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 16384)
-            temperature = float(req.get("temperature") if req.get("temperature") is not None else 0.7)
+            temperature = float(req.get("temperature") if req.get("temperature") is not None else 1.0)
             top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
             top_k = int(req.get("top_k") if req.get("top_k") is not None else 20)
-            rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else (1.05 if temperature > 0.0 else 1.0))
+            rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else 1.0)
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
