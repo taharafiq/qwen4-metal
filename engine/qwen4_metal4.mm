@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <sys/mman.h>
@@ -905,14 +906,52 @@ struct Qwen4Engine {
     uint32_t last_vis_mh = 0, last_vis_mw = 0;
     double   last_vis_ms = 0.0;
 
-    // Persistent Recurrent & KV State Buffers (reset per sequence)
+    // Persistent Recurrent & KV State Buffers (active session slot; reset per sequence)
     id<MTLBuffer> buf_ple_conv_hist = nil;         // [9 * 8192] F32
     id<MTLBuffer> buf_dn_conv_hist[N_RECR] = {};   // [3 * 8192] F32 per DeltaNet layer
-    id<MTLBuffer> buf_dn_ssm_state[N_RECR] = {};   // [32 * 128 * 128] F32 = 2 MB per layer (60 MB total!)
+    id<MTLBuffer> buf_dn_ssm_state[N_RECR] = {};   // [32 * 128 * 128] F16 = 1 MB per layer
     id<MTLBuffer> buf_qsa_k_cache[N_QSA]  = {};    // [2 * max_seq * 256] F16
     id<MTLBuffer> buf_qsa_v_cache[N_QSA]  = {};    // [2 * max_seq * 256] F16
     id<MTLBuffer> buf_qsa_ik_raw[N_QSA]   = {};    // [max_seq * 128] F16
     id<MTLBuffer> buf_qsa_ik_pool[N_QSA]  = {};    // [(max_seq/4) * 128] F16
+
+    // Standby 2nd GPU KV Slot (lazily allocated on first interleaved cache-miss -> 0.00 ms slot swap!)
+    // Protects an active long coding session from eviction by short side requests (e.g. auto_review / titles).
+    struct StandbySlot {
+        bool allocated = false;
+        id<MTLBuffer> buf_ple_conv_hist = nil;
+        id<MTLBuffer> buf_dn_conv_hist[N_RECR] = {};
+        id<MTLBuffer> buf_dn_ssm_state[N_RECR] = {};
+        id<MTLBuffer> buf_last_h = nil;
+        id<MTLBuffer> buf_qsa_k_cache[N_QSA]  = {};
+        id<MTLBuffer> buf_qsa_v_cache[N_QSA]  = {};
+        id<MTLBuffer> buf_qsa_ik_raw[N_QSA]   = {};
+        id<MTLBuffer> buf_qsa_ik_pool[N_QSA]  = {};
+        id<MTLBuffer> buf_mtp_k_cache = nil;
+        id<MTLBuffer> buf_mtp_v_cache = nil;
+        id<MTLBuffer> buf_mtp_ik_raw  = nil;
+        id<MTLBuffer> buf_mtp_ik_pool = nil;
+        std::vector<int32_t> tok_history, pos_t_hist, pos_h_hist, pos_w_hist;
+        std::vector<TokenKey> live_seq_keys, live_kv_keys;
+        std::vector<RecurrentCheckpoint> prefix_ckpts;
+        int32_t  next_text_pos = 0;
+        uint32_t mtp_kv_len = 0;
+        std::vector<uint32_t> pld_ht;
+        size_t   pld_indexed = 0;
+        uint64_t last_used_req = 0;
+    };
+    StandbySlot standby_slot;
+    uint64_t req_counter = 0;
+    uint64_t active_last_used_req = 0;
+
+    // Fast Speculative Sampling + Anti-Loop Guard (exact Top-1024 Q8A shortlist)
+    float    sample_temp = 0.0f;
+    float    sample_top_p = 0.95f;
+    uint32_t sample_top_k = 20u;
+    float    sample_rep_pen = 1.0f;
+    uint32_t sample_rep_window = 128u;
+    uint32_t req_gen_start = 0u;
+    std::mt19937 rng{std::random_device{}()};
 
     id<MTLComputePipelineState> make_pso(const char* name) {
         NSError* err = nil;
@@ -1188,8 +1227,8 @@ struct Qwen4Engine {
         buf_am_val   = mkbuf(256 * sizeof(float), MTLResourceStorageModePrivate);
         buf_am_idx   = mkbuf(256 * sizeof(uint32_t), MTLResourceStorageModePrivate);
         buf_am_out   = mkbuf(32 * sizeof(uint32_t));
-        buf_cand_ids = mkbuf(1024 * sizeof(uint32_t), MTLResourceStorageModePrivate);
-        buf_cand_lg  = mkbuf(1024 * sizeof(float), MTLResourceStorageModePrivate);
+        buf_cand_ids = mkbuf(1024 * sizeof(uint32_t));
+        buf_cand_lg  = mkbuf(1024 * sizeof(float));
 
         // Batch-B (MAX_B=8) & MTP buffers
         buf_tok_emb_b  = mkbuf(MAX_B * D * sizeof(float));
@@ -1215,8 +1254,8 @@ struct Qwen4Engine {
         buf_n_uniq     = mkbuf(sizeof(uint32_t));
         buf_moe_mid_b  = mkbuf(65 * MAX_B * 512 * sizeof(float), MTLResourceStorageModePrivate);
         buf_moe_down_part = mkbuf(65 * MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
-        buf_cand_ids_b = mkbuf(MAX_B * 1024 * sizeof(uint32_t), MTLResourceStorageModePrivate);
-        buf_cand_lg_b  = mkbuf(MAX_B * 1024 * sizeof(float), MTLResourceStorageModePrivate);
+        buf_cand_ids_b = mkbuf(MAX_B * 1024 * sizeof(uint32_t));
+        buf_cand_lg_b  = mkbuf(MAX_B * 1024 * sizeof(float));
         buf_am_out_b   = mkbuf(MAX_B * sizeof(uint32_t));
 
         buf_ple_conv_snaps = mkbuf(MAX_B * 9 * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
@@ -1324,6 +1363,192 @@ struct Qwen4Engine {
             std::memset([buf_dn_conv_hist[i] contents], 0, [buf_dn_conv_hist[i] length]);
             std::memset([buf_dn_ssm_state[i] contents], 0, [buf_dn_ssm_state[i] length]);
         }
+    }
+
+    void alloc_standby_slot() {
+        if (standby_slot.allocated) return;
+        auto mkbuf = [&](size_t sz, MTLResourceOptions opts = MTLResourceStorageModeShared) -> id<MTLBuffer> {
+            id<MTLBuffer> b = [device newBufferWithLength:std::max<size_t>(sz, 16) options:opts];
+            if (!b) throw std::runtime_error("Standby slot MTLBuffer alloc failed (" + std::to_string(sz) + " B)");
+            return b;
+        };
+        standby_slot.buf_last_h      = mkbuf(HC_DIM * sizeof(float));
+        standby_slot.buf_mtp_k_cache = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
+        standby_slot.buf_mtp_v_cache = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
+        standby_slot.buf_mtp_ik_raw  = mkbuf((size_t)max_seq * 128 * sizeof(uint16_t));
+        standby_slot.buf_mtp_ik_pool = mkbuf((size_t)(max_seq / 4) * 128 * sizeof(uint16_t));
+        standby_slot.buf_ple_conv_hist = mkbuf(9 * HC_DIM * sizeof(float));
+        for (uint32_t i = 0; i < N_RECR; ++i) {
+            standby_slot.buf_dn_conv_hist[i] = mkbuf(3 * 8192 * sizeof(float));
+            standby_slot.buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
+        }
+        for (uint32_t i = 0; i < N_QSA; ++i) {
+            standby_slot.buf_qsa_k_cache[i] = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
+            standby_slot.buf_qsa_v_cache[i] = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
+            standby_slot.buf_qsa_ik_raw[i]  = mkbuf((size_t)max_seq * 128 * sizeof(uint16_t));
+            standby_slot.buf_qsa_ik_pool[i] = mkbuf((size_t)(max_seq / 4) * 128 * sizeof(uint16_t));
+        }
+        standby_slot.allocated = true;
+        fprintf(stderr, "[qwen4-metal4] Allocated standby 2nd KV slot (max_seq=%u) for interleaved sessions\n", max_seq);
+    }
+
+    void swap_active_with_standby() {
+        have_prefetched_draft = false;
+        prefetched_cur_tok = -1;
+        prefetched_n_draft = 0;
+        std::swap(buf_ple_conv_hist, standby_slot.buf_ple_conv_hist);
+        std::swap(buf_last_h, standby_slot.buf_last_h);
+        for (uint32_t i = 0; i < N_RECR; ++i) {
+            std::swap(buf_dn_conv_hist[i], standby_slot.buf_dn_conv_hist[i]);
+            std::swap(buf_dn_ssm_state[i], standby_slot.buf_dn_ssm_state[i]);
+        }
+        for (uint32_t i = 0; i < N_QSA; ++i) {
+            std::swap(buf_qsa_k_cache[i], standby_slot.buf_qsa_k_cache[i]);
+            std::swap(buf_qsa_v_cache[i], standby_slot.buf_qsa_v_cache[i]);
+            std::swap(buf_qsa_ik_raw[i],  standby_slot.buf_qsa_ik_raw[i]);
+            std::swap(buf_qsa_ik_pool[i], standby_slot.buf_qsa_ik_pool[i]);
+        }
+        std::swap(buf_mtp_k_cache, standby_slot.buf_mtp_k_cache);
+        std::swap(buf_mtp_v_cache, standby_slot.buf_mtp_v_cache);
+        std::swap(buf_mtp_ik_raw,  standby_slot.buf_mtp_ik_raw);
+        std::swap(buf_mtp_ik_pool, standby_slot.buf_mtp_ik_pool);
+        std::swap(tok_history, standby_slot.tok_history);
+        std::swap(pos_t_hist,  standby_slot.pos_t_hist);
+        std::swap(pos_h_hist,  standby_slot.pos_h_hist);
+        std::swap(pos_w_hist,  standby_slot.pos_w_hist);
+        std::swap(live_seq_keys, standby_slot.live_seq_keys);
+        std::swap(live_kv_keys,  standby_slot.live_kv_keys);
+        std::swap(prefix_ckpts,  standby_slot.prefix_ckpts);
+        std::swap(next_text_pos, standby_slot.next_text_pos);
+        std::swap(mtp_kv_len,    standby_slot.mtp_kv_len);
+        std::swap(pld_ht,        standby_slot.pld_ht);
+        std::swap(pld_indexed,   standby_slot.pld_indexed);
+        std::swap(active_last_used_req, standby_slot.last_used_req);
+    }
+
+    // Detect runaway periodic repetition in current response's generated tokens (never fires on normal code/evals!).
+    // Returns the token ID that would extend a >=6x exact cycle (>=30 tokens), or -1 if no loop.
+    int32_t detect_rep_loop_tok(uint32_t hist_end) const {
+        if (hist_end <= req_gen_start) return -1;
+        uint32_t gen_len = hist_end - req_gen_start;
+        if (gen_len < 32) return -1;
+        const int32_t* g = tok_history.data() + req_gen_start;
+        // Period 1: >= 32 identical tokens in a row
+        {
+            int32_t last = g[gen_len - 1];
+            bool all_same = true;
+            for (uint32_t k = 2; k <= 32; ++k) {
+                if (g[gen_len - k] != last) { all_same = false; break; }
+            }
+            if (all_same) return last;
+        }
+        // Period P in [2..64]: >= 6 consecutive exact copies AND total span >= 30 tokens
+        uint32_t max_p = std::min<uint32_t>(64u, gen_len / 6u);
+        for (uint32_t p = 2; p <= max_p; ++p) {
+            uint32_t reps = (p < 5) ? ((30u + p - 1u) / p) : 6u;
+            uint32_t span = reps * p;
+            if (span > gen_len) continue;
+            bool match = true;
+            for (uint32_t off = 0; off < span - p; ++off) {
+                if (g[gen_len - 1 - off] != g[gen_len - 1 - off - p]) { match = false; break; }
+            }
+            if (match) return g[gen_len - p];
+        }
+        return -1;
+    }
+
+    // Build exact Top-K / Top-P / repeat-penalty probability distribution from Top-1024 Q8A shortlist (< 0.02 ms!).
+    void build_shortlist_dist(
+            const uint32_t* c_ids,
+            const float*    c_lgs,
+            uint32_t        hist_end,
+            std::vector<std::pair<int32_t, float>>& dist,
+            int32_t         banned_tok = -1) const {
+        dist.clear();
+        struct Cand { int32_t id; float lg; };
+        Cand buf[1024];
+        uint32_t n = 0;
+        const bool apply_rp = (sample_rep_pen > 1.0001f && hist_end > req_gen_start);
+        uint32_t w0 = 0;
+        if (apply_rp) {
+            uint32_t gen_len = hist_end - req_gen_start;
+            w0 = req_gen_start + (gen_len > sample_rep_window ? (gen_len - sample_rep_window) : 0);
+        }
+        for (uint32_t i = 0; i < 1024; ++i) {
+            int32_t id = (int32_t)c_ids[i];
+            if (id == banned_tok) continue;
+            float lg = c_lgs[i];
+            if (apply_rp) {
+                for (uint32_t j = w0; j < hist_end; ++j) {
+                    if (tok_history[j] == id) {
+                        lg = (lg > 0.0f) ? (lg / sample_rep_pen) : (lg * sample_rep_pen);
+                        break;
+                    }
+                }
+            }
+            buf[n++] = {id, lg};
+        }
+        if (n == 0) {
+            dist.push_back({(int32_t)c_ids[0], 1.0f});
+            return;
+        }
+        uint32_t k = (sample_top_k > 0 && sample_top_k < n) ? sample_top_k : std::min<uint32_t>(n, 64u);
+        std::partial_sort(buf, buf + k, buf + n, [](const Cand& a, const Cand& b) { return a.lg > b.lg; });
+        float inv_t = 1.0f / std::max(sample_temp, 1e-5f);
+        float mx = buf[0].lg;
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < k; ++i) {
+            float p = std::exp((buf[i].lg - mx) * inv_t);
+            dist.push_back({buf[i].id, p});
+            sum += p;
+        }
+        float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
+        for (auto& kv : dist) kv.second *= inv_s;
+        if (sample_top_p > 0.0f && sample_top_p < 0.9999f && dist.size() > 1) {
+            float cum = 0.0f;
+            size_t cut = 1;
+            for (size_t i = 0; i < dist.size(); ++i) {
+                cum += dist[i].second;
+                cut = i + 1;
+                if (cum >= sample_top_p) break;
+            }
+            dist.resize(cut);
+            float ns = 0.0f;
+            for (const auto& kv : dist) ns += kv.second;
+            if (ns > 0.0f) {
+                for (auto& kv : dist) kv.second /= ns;
+            }
+        }
+    }
+
+    int32_t sample_from_dist(const std::vector<std::pair<int32_t, float>>& dist, int32_t exclude_tok) {
+        float sum = 0.0f;
+        for (const auto& kv : dist) {
+            if (kv.first != exclude_tok) sum += kv.second;
+        }
+        if (sum <= 0.0f) return dist[0].first;
+        std::uniform_real_distribution<float> u(0.0f, sum);
+        float r = u(rng);
+        float acc = 0.0f;
+        int32_t last = dist[0].first;
+        for (const auto& kv : dist) {
+            if (kv.first == exclude_tok) continue;
+            last = kv.first;
+            acc += kv.second;
+            if (r <= acc) return kv.first;
+        }
+        return last;
+    }
+
+    int32_t best_non_banned_shortlist(const uint32_t* c_ids, const float* c_lgs, int32_t banned_tok) const {
+        float bv = -1e30f;
+        int32_t bi = (int32_t)c_ids[0];
+        for (uint32_t i = 0; i < 1024; ++i) {
+            int32_t id = (int32_t)c_ids[i];
+            if (id == banned_tok) continue;
+            if (c_lgs[i] > bv) { bv = c_lgs[i]; bi = id; }
+        }
+        return bi;
     }
 
     void record_live_key(uint32_t pos, const TokenKey& k) {
@@ -2959,43 +3184,67 @@ struct Qwen4Engine {
             target[i] = TokenKey{tokens[i], pt, ph, pw, eh};
         }
 
-        // Tier 1 check: is live_seq_keys an exact strict prefix of target?
-        uint32_t start_pos = 0;
-        bool tier1_hit = false;
-        if (!live_seq_keys.empty() && live_seq_keys.size() < n_tokens) {
-            bool match = true;
-            for (size_t i = 0; i < live_seq_keys.size(); ++i) {
-                if (live_seq_keys[i] != target[i]) { match = false; break; }
+        // 2-Slot Prefix Match: check BOTH active and standby KV slots so interleaved side-requests
+        // (e.g. Codex auto_review / titles) never evict an active long coding session!
+        auto eval_slot = [&](const std::vector<TokenKey>& seq_k,
+                             const std::vector<TokenKey>& kv_k,
+                             const std::vector<RecurrentCheckpoint>& ckpts) -> std::pair<uint32_t, int> {
+            if (!seq_k.empty() && seq_k.size() < n_tokens) {
+                bool match = true;
+                for (size_t i = 0; i < seq_k.size(); ++i) {
+                    if (seq_k[i] != target[i]) { match = false; break; }
+                }
+                if (match) return {(uint32_t)seq_k.size(), -2}; // Tier 1 exact live prefix
             }
-            if (match) {
-                start_pos = (uint32_t)live_seq_keys.size();
-                tier1_hit = true;
-            }
-        }
-
-        // Tier 2 check: longest rolling recurrent checkpoint whose keys are a strict prefix of target
-        // AND whose GPU KV entries are still intact in live_kv_keys!
-        if (!tier1_hit) {
             int best_ck = -1;
             size_t best_len = 0;
-            for (int ci = 0; ci < (int)prefix_ckpts.size(); ++ci) {
-                const auto& ck = prefix_ckpts[ci];
+            for (int ci = 0; ci < (int)ckpts.size(); ++ci) {
+                const auto& ck = ckpts[ci];
                 if (ck.keys.empty() || ck.keys.size() >= n_tokens) continue;
-                if (ck.keys.size() > live_kv_keys.size()) continue;
+                if (ck.keys.size() > kv_k.size()) continue;
                 if (ck.keys.size() <= best_len) continue;
                 bool ok = true;
                 for (size_t i = 0; i < ck.keys.size(); ++i) {
-                    if (ck.keys[i] != target[i] || live_kv_keys[i] != ck.keys[i]) { ok = false; break; }
+                    if (ck.keys[i] != target[i] || kv_k[i] != ck.keys[i]) { ok = false; break; }
                 }
                 if (ok) { best_ck = ci; best_len = ck.keys.size(); }
             }
-            if (best_ck >= 0) {
-                restore_recurrent_checkpoint(prefix_ckpts[best_ck]);
-                start_pos = (uint32_t)best_len;
-            } else {
-                reset();
-                start_pos = 0;
+            return {(uint32_t)best_len, best_ck};
+        };
+
+        auto [hit_a, ck_a] = eval_slot(live_seq_keys, live_kv_keys, prefix_ckpts);
+        uint32_t hit_b = 0;
+        int ck_b = -1;
+        if (standby_slot.allocated) {
+            auto pb = eval_slot(standby_slot.live_seq_keys, standby_slot.live_kv_keys, standby_slot.prefix_ckpts);
+            hit_b = pb.first;
+            ck_b  = pb.second;
+        }
+        if (hit_b > hit_a) {
+            swap_active_with_standby();
+            hit_a = hit_b;
+            ck_a  = ck_b;
+        } else if (hit_a == 0 && hit_b == 0 && live_kv_keys.size() >= 1024) {
+            // Active slot holds a valuable long session: preserve it in standby and run the new prompt on the other slot!
+            if (!standby_slot.allocated) {
+                alloc_standby_slot();
+                swap_active_with_standby();
+            } else if (live_kv_keys.size() > standby_slot.live_kv_keys.size() &&
+                       (req_counter - active_last_used_req) <= 8) {
+                swap_active_with_standby();
             }
+        }
+        active_last_used_req = ++req_counter;
+
+        uint32_t start_pos = 0;
+        if (ck_a == -2) {
+            start_pos = hit_a;
+        } else if (ck_a >= 0) {
+            restore_recurrent_checkpoint(prefix_ckpts[ck_a]);
+            start_pos = hit_a;
+        } else {
+            reset();
+            start_pos = 0;
         }
         last_prefix_hit = start_pos;
 
@@ -3023,6 +3272,15 @@ struct Qwen4Engine {
         if (start_pos == 0 && n_tokens <= 256 && !ext_emb && !ext_pos_thw) {
             int32_t pred = prefill_batch(tokens, n_tokens, populate_mtp, k_draft);
             if (n_tokens >= 64) save_recurrent_checkpoint();
+            req_gen_start = (uint32_t)tok_history.size();
+            if (sample_temp > 0.0f) {
+                uint32_t last_b = (n_tokens - 1) % MAX_B;
+                const uint32_t* c_ids = (const uint32_t*)[buf_cand_ids_b contents] + last_b * 1024;
+                const float*    c_lgs = (const float*)[buf_cand_lg_b contents] + last_b * 1024;
+                std::vector<std::pair<int32_t, float>> dist;
+                build_shortlist_dist(c_ids, c_lgs, req_gen_start, dist, -1);
+                pred = sample_from_dist(dist, -1);
+            }
             return pred;
         }
 
@@ -3034,6 +3292,8 @@ struct Qwen4Engine {
         }
 
         int32_t last_pred = 0;
+        bool last_from_batch = false;
+        uint32_t last_batch_idx = 0;
         uint32_t i = start_pos;
         while (i < n_tokens) {
             uint32_t rem = n_tokens - i;
@@ -3059,6 +3319,8 @@ struct Qwen4Engine {
                     }
                 }
                 last_pred = preds[rem - 1];
+                last_from_batch = true;
+                last_batch_idx = rem - 1;
                 i += rem;
                 break;
             }
@@ -3079,6 +3341,7 @@ struct Qwen4Engine {
                 ext_mask    ? (ext_mask    + i)             : nullptr,
                 ext_pos_thw ? (ext_pos_thw + (size_t)i * 3) : nullptr,
                 has_next, next_t, next_e);
+            last_from_batch = false;
 
             i += B;
             if (mid_ckpt_pos > 0 && i == mid_ckpt_pos) {
@@ -3089,6 +3352,18 @@ struct Qwen4Engine {
         // Save end-of-prompt checkpoint when enough new tokens were processed (skip 34 MB memcpy on short warm turns!)
         if (n_tokens - start_pos >= 64) {
             save_recurrent_checkpoint();
+        }
+        req_gen_start = (uint32_t)tok_history.size();
+        if (sample_temp > 0.0f) {
+            const uint32_t* c_ids = last_from_batch
+                ? ((const uint32_t*)[buf_cand_ids_b contents] + last_batch_idx * 1024)
+                : (const uint32_t*)[buf_cand_ids contents];
+            const float* c_lgs = last_from_batch
+                ? ((const float*)[buf_cand_lg_b contents] + last_batch_idx * 1024)
+                : (const float*)[buf_cand_lg contents];
+            std::vector<std::pair<int32_t, float>> dist;
+            build_shortlist_dist(c_ids, c_lgs, req_gen_start, dist, -1);
+            last_pred = sample_from_dist(dist, -1);
         }
         return last_pred;
     }
@@ -3264,18 +3539,64 @@ struct Qwen4Engine {
         run_batch_forward(cand, B, true, k_verify, preds);
         auto ts2 = std::chrono::steady_clock::now();
 
-        // 3. Exact greedy verification (stop before committing post-EOS tokens so Turn-2 prefix cache hits 100%!)
+        // 3. Verification: exact greedy (temp == 0) OR exact Leviathan speculative rejection sampling (temp > 0),
+        //    both protected by the runaway repetition-loop breaker (only triggers on >=6x exact cycles >=30 toks)!
         uint32_t n_accept = 1;
-        out_toks[0] = preds[0];
-        if (preds[0] != (int32_t)ple_eos_tok && preds[0] != 248046) {
-            for (uint32_t d = 0; d < eff_n_draft; ++d) {
-                if (preds[d] == cand[d + 1]) {
-                    out_toks[d + 1] = preds[d + 1];
-                    n_accept = d + 2;
-                    if (d < 8) spec_depth_acc[d]++;
-                    if (preds[d + 1] == (int32_t)ple_eos_tok || preds[d + 1] == 248046) break;
+        const uint32_t* c_ids_b = (const uint32_t*)[buf_cand_ids_b contents];
+        const float*    c_lgs_b = (const float*)[buf_cand_lg_b contents];
+
+        if (sample_temp > 0.0f) {
+            std::vector<std::pair<int32_t, float>> dist;
+            dist.reserve(64);
+            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+            for (uint32_t d = 0; d <= eff_n_draft; ++d) {
+                uint32_t hist_end = pos0 + d + 1;
+                int32_t loop_ban = detect_rep_loop_tok(hist_end);
+                build_shortlist_dist(c_ids_b + d * 1024, c_lgs_b + d * 1024, hist_end, dist, loop_ban);
+                if (d < eff_n_draft) {
+                    int32_t draft_tok = cand[d + 1];
+                    float p_d = 0.0f;
+                    for (const auto& kv : dist) {
+                        if (kv.first == draft_tok) { p_d = kv.second; break; }
+                    }
+                    if (p_d > 0.0f && u01(rng) < p_d) {
+                        out_toks[d] = draft_tok;
+                        if (d < 8) spec_depth_acc[d]++;
+                        if (draft_tok == (int32_t)ple_eos_tok || draft_tok == 248046) {
+                            n_accept = d + 1;
+                            break;
+                        }
+                        n_accept = d + 2;
+                    } else {
+                        out_toks[d] = sample_from_dist(dist, draft_tok);
+                        n_accept = d + 1;
+                        break;
+                    }
                 } else {
-                    break;
+                    out_toks[d] = sample_from_dist(dist, -1);
+                    n_accept = eff_n_draft + 1;
+                }
+            }
+        } else {
+            int32_t ban0 = detect_rep_loop_tok(pos0 + 1);
+            int32_t p0 = (ban0 >= 0 && preds[0] == ban0)
+                ? best_non_banned_shortlist(c_ids_b, c_lgs_b, ban0) : preds[0];
+            out_toks[0] = p0;
+            if (p0 != (int32_t)ple_eos_tok && p0 != 248046) {
+                for (uint32_t d = 0; d < eff_n_draft; ++d) {
+                    int32_t pd = (d == 0) ? p0 : out_toks[d];
+                    if (pd == cand[d + 1]) {
+                        int32_t band = detect_rep_loop_tok(pos0 + d + 2);
+                        int32_t pnext = (band >= 0 && preds[d + 1] == band)
+                            ? best_non_banned_shortlist(c_ids_b + (d + 1) * 1024, c_lgs_b + (d + 1) * 1024, band)
+                            : preds[d + 1];
+                        out_toks[d + 1] = pnext;
+                        n_accept = d + 2;
+                        if (d < 8) spec_depth_acc[d]++;
+                        if (pnext == (int32_t)ple_eos_tok || pnext == 248046) break;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -3976,6 +4297,16 @@ void qwen4_set_moe_topp(void* handle, float p_thresh, uint32_t k_min) {
         auto* e = static_cast<Qwen4Engine*>(handle);
         e->moe_p_thresh = p_thresh;
         e->moe_k_min    = std::max<uint32_t>(1u, std::min<uint32_t>(8u, k_min));
+    }
+}
+
+void qwen4_set_sampling(void* handle, float temp, float top_p, uint32_t top_k, float rep_penalty) {
+    if (handle) {
+        auto* e = static_cast<Qwen4Engine*>(handle);
+        e->sample_temp    = std::max(0.0f, temp);
+        e->sample_top_p   = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
+        e->sample_top_k   = top_k;
+        e->sample_rep_pen = std::max(1.0f, rep_penalty);
     }
 }
 

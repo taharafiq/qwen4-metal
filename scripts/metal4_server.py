@@ -270,6 +270,9 @@ class Metal4Runtime:
         self.lib.qwen4_spec_round.restype = ctypes.c_uint32
         self.lib.qwen4_set_ngram.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.qwen4_set_moe_topp.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_uint32]
+        self.lib.qwen4_set_sampling.argtypes = [
+            ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_uint32, ctypes.c_float
+        ]
         self.lib.qwen4_get_spec_stats.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint64),
@@ -305,8 +308,7 @@ class Metal4Runtime:
             ok = self.lib.qwen4_load_vision(self.handle, mmproj_path.encode(), vis_metal.encode())
             self.has_vision = bool(ok)
         self.lock = threading.Lock()
-        self._last_prompt_str = ""
-        self._last_prompt_ids: list[int] = []
+        self._prompt_cache: list[tuple[str, list[int]]] = []
 
         # Quick warmup: pre-fault NAX prefill + all 256 MoE weight pages + MTP decode before Request #1!
         tw0 = time.monotonic()
@@ -358,22 +360,30 @@ class Metal4Runtime:
         return top_idx[-1]
 
     def encode_prompt_cached(self, prompt_str: str) -> list[int]:
-        if (
-            self._last_prompt_str
-            and len(prompt_str) > len(self._last_prompt_str)
-            and prompt_str.startswith(self._last_prompt_str)
-            and (
-                self._last_prompt_str.endswith("</think>")
-                or self._last_prompt_str.endswith("<think>")
-                or self._last_prompt_str.endswith("<|im_end|>\n")
-            )
-        ):
-            suffix_ids = self.tok.encode(prompt_str[len(self._last_prompt_str):], parse_special=True)
-            ids = self._last_prompt_ids + suffix_ids
+        best_p: str | None = None
+        best_ids: list[int] | None = None
+        for ps, pids in self._prompt_cache:
+            if (
+                ps
+                and len(prompt_str) > len(ps)
+                and prompt_str.startswith(ps)
+                and (ps.endswith("</think>") or ps.endswith("<think>") or ps.endswith("<|im_end|>\n"))
+                and (best_p is None or len(ps) > len(best_p))
+            ):
+                best_p = ps
+                best_ids = pids
+        if best_p is not None and best_ids is not None:
+            suffix_ids = self.tok.encode(prompt_str[len(best_p):], parse_special=True)
+            ids = best_ids + suffix_ids
         else:
             ids = self.tok.encode(prompt_str, parse_special=True)
-        self._last_prompt_str = prompt_str
-        self._last_prompt_ids = ids
+        # Keep up to 2 distinct session prefixes (longest + most recent)
+        updated = [(prompt_str, ids)]
+        for ps, pids in self._prompt_cache:
+            if ps != best_p and ps != prompt_str:
+                updated.append((ps, pids))
+                break
+        self._prompt_cache = updated
         return ids
 
     def generate(
@@ -386,6 +396,7 @@ class Metal4Runtime:
         in_thinking: bool,
         images: list[bytes] | None = None,
         on_piece=None,
+        rep_penalty: float = 1.0,
     ) -> dict[str, Any]:
         with self.lock:
             vision_ms = 0.0
@@ -456,9 +467,16 @@ class Metal4Runtime:
 
             t_pf0 = time.monotonic()
             n_prompt = len(prompt_ids)
-            use_spec = (self.mtp > 0 and temperature == 0.0)
+            use_spec = (self.mtp > 0 and self.quant != "q8a")
+            self.lib.qwen4_set_sampling(
+                self.handle,
+                ctypes.c_float(temperature),
+                ctypes.c_float(top_p),
+                ctypes.c_uint32(max(0, top_k)),
+                ctypes.c_float(rep_penalty),
+            )
             next_tok = 0
-            lm_mode = 2 if temperature > 0.0 else 1
+            lm_mode = 2 if (temperature > 0.0 and not use_spec) else 1
 
             if ext_emb_arr is not None:
                 arr = (ctypes.c_int32 * n_prompt)(*prompt_ids)
@@ -713,8 +731,9 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 
             max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
             temperature = float(req.get("temperature", 0.0))
-            top_p = float(req.get("top_p", 1.0))
+            top_p = float(req.get("top_p", 0.95 if temperature > 0.0 else 1.0))
             top_k = int(req.get("top_k", 20))
+            rep_penalty = float(req.get("repetition_penalty", 1.05 if temperature > 0.0 else 1.0))
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -725,7 +744,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             created = int(time.time())
 
             if not stream:
-                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images)
+                res = rt.generate(
+                    prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
+                    images=images, rep_penalty=rep_penalty,
+                )
                 msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
                 if res["reasoning"]:
                     msg["reasoning_content"] = res["reasoning"]
@@ -789,7 +811,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
 
-            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images, on_piece=on_piece)
+            res = rt.generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
+                images=images, on_piece=on_piece, rep_penalty=rep_penalty,
+            )
 
             if has_tools:
                 final_delta: dict[str, Any] = {}
@@ -831,9 +856,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                 effort = "off"
 
             max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 16384)
-            temperature = float(req.get("temperature", 0.0))
-            top_p = float(req.get("top_p", 1.0))
-            top_k = int(req.get("top_k", 20))
+            temperature = float(req.get("temperature") if req.get("temperature") is not None else 0.7)
+            top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
+            top_k = int(req.get("top_k") if req.get("top_k") is not None else 20)
+            rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else (1.05 if temperature > 0.0 else 1.0))
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -846,7 +872,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             has_tools = bool(tools)
 
             if not stream:
-                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images)
+                res = rt.generate(
+                    prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
+                    images=images, rep_penalty=rep_penalty,
+                )
                 full_text = res["content"]
                 output_items: list[dict[str, Any]] = []
                 if full_text or not res["tool_calls"]:
@@ -950,7 +979,10 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                     "delta": txt,
                 })
 
-            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images, on_piece=on_piece)
+            res = rt.generate(
+                prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
+                images=images, on_piece=on_piece, rep_penalty=rep_penalty,
+            )
 
             full_text = res["content"]
             output_items = []
