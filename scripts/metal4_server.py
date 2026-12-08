@@ -46,7 +46,7 @@ def extract_message_images(messages: list[dict]) -> list[bytes]:
             if not isinstance(item, dict):
                 continue
             t = item.get("type")
-            if t not in ("image", "image_url"):
+            if t not in ("image", "image_url", "input_image"):
                 continue
             url = item.get("image_url")
             if isinstance(url, dict):
@@ -72,9 +72,9 @@ def _render_content(content: Any) -> str:
                 parts.append(item)
             elif isinstance(item, dict):
                 t = item.get("type")
-                if t == "text":
+                if t in ("text", "input_text", "output_text"):
                     parts.append(item.get("text") or "")
-                elif t in ("image", "image_url"):
+                elif t in ("image", "image_url", "input_image"):
                     parts.append("<|vision_start|><|image_pad|><|vision_end|>")
                 elif t in ("video", "video_url"):
                     parts.append("<|vision_start|><|video_pad|><|vision_end|>")
@@ -97,7 +97,8 @@ def _render_tools(tools: list[dict]) -> str:
         elif "function" in tool:
             spec = {"type": "function", "function": tool["function"]}
         else:
-            spec = {"type": "function", "function": tool}
+            fn_obj = {k: v for k, v in tool.items() if k != "type"}
+            spec = {"type": "function", "function": fn_obj}
         lines.append(json.dumps(spec, ensure_ascii=False) + "\n")
     lines.append(
         "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
@@ -565,6 +566,12 @@ class Metal4Runtime:
             if tool_calls and finish_reason == "stop":
                 finish_reason = "tool_calls"
 
+            print(
+                f"[req] ptoks={n_prompt} cache={cache_hit} pf={prompt_ms:.1f}ms "
+                f"ctoks={n_gen} dec={pred_tps:.1f}t/s finish={finish_reason}",
+                file=sys.stderr,
+                flush=True,
+            )
             return {
                 "content": content_str,
                 "reasoning": reasoning_str,
@@ -573,7 +580,6 @@ class Metal4Runtime:
                 "prompt_tokens": n_prompt,
                 "completion_tokens": n_gen,
                 "timings": {
-                    "prompt_n": n_prompt,
                     "prompt_n": max(1, n_prompt - cache_hit),
                     "cache_n": cache_hit,
                     "vision_ms": round(vision_ms, 2),
@@ -585,6 +591,73 @@ class Metal4Runtime:
                     **spec_info,
                 },
             }
+
+
+def _responses_to_messages(req: dict) -> tuple[list[dict], str | None, list[dict] | None]:
+    messages: list[dict] = []
+    instructions = req.get("instructions")
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+    inp = req.get("input")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type", "message")
+            if itype == "function_call":
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": item.get("call_id") or item.get("id") or "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": item.get("arguments", "{}"),
+                        },
+                    }],
+                })
+            elif itype == "function_call_output":
+                out = item.get("output", "")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id", ""),
+                    "content": out if isinstance(out, (str, list)) else json.dumps(out, ensure_ascii=False),
+                })
+            elif itype == "custom_tool_call":
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": item.get("call_id") or item.get("id") or "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": json.dumps({"input": item.get("input", "")}, ensure_ascii=False),
+                        },
+                    }],
+                })
+            elif itype == "custom_tool_call_output":
+                out = item.get("output", "")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id", ""),
+                    "content": out if isinstance(out, (str, list)) else json.dumps(out, ensure_ascii=False),
+                })
+            elif "role" in item:
+                messages.append({"role": item["role"], "content": item.get("content", "")})
+    reasoning_obj = req.get("reasoning") or {}
+    effort = reasoning_obj.get("effort") if isinstance(reasoning_obj, dict) else None
+    if effort is None:
+        effort = req.get("reasoning_effort")
+    if effort in ("minimal",):
+        effort = "low"
+    elif effort in ("medium",):
+        effort = "high"
+    tools = req.get("tools")
+    return messages, effort, tools
 
 
 def make_handler(rt: Metal4Runtime, model_id: str):
@@ -620,6 +693,8 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 
             if self.path.startswith("/v1/chat/completions"):
                 self._handle_chat(req)
+            elif self.path.startswith("/v1/responses"):
+                self._handle_responses(req)
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -745,6 +820,233 @@ def make_handler(rt: Metal4Runtime, model_id: str):
                 "timings": res["timings"],
             })
             sse_q.put(b"data: [DONE]\n\n")
+            sse_q.put(None)
+            writer_th.join(timeout=10)
+
+        def _handle_responses(self, req: dict):
+            messages, effort, tools = _responses_to_messages(req)
+            if effort is None:
+                effort = "high"
+            if effort in ("none", "off"):
+                effort = "off"
+
+            max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 16384)
+            temperature = float(req.get("temperature", 0.0))
+            top_p = float(req.get("top_p", 1.0))
+            top_k = int(req.get("top_k", 20))
+            stream = bool(req.get("stream", False))
+
+            images = extract_message_images(messages)
+            prompt_str = render_qwen4_prompt(messages, tools=tools, effort=effort)
+            prompt_ids = rt.tok.encode(prompt_str, parse_special=True) if images else rt.encode_prompt_cached(prompt_str)
+            in_thinking = (effort != "off")
+            resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+            msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            created = int(time.time())
+            has_tools = bool(tools)
+
+            if not stream:
+                res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images)
+                full_text = res["content"]
+                output_items: list[dict[str, Any]] = []
+                if full_text or not res["tool_calls"]:
+                    output_items.append({
+                        "id": msg_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+                    })
+                for tc in res["tool_calls"]:
+                    output_items.append({
+                        "id": f"fc_{uuid.uuid4().hex[:10]}",
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": tc["id"],
+                        "name": tc["function"]["name"],
+                        "arguments": tc["function"]["arguments"],
+                    })
+                self._send_json(200, {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "completed",
+                    "model": model_id,
+                    "output": output_items,
+                    "output_text": full_text,
+                    "usage": {
+                        "input_tokens": res["prompt_tokens"],
+                        "input_tokens_details": {"cached_tokens": res["timings"]["cache_n"]},
+                        "output_tokens": res["completion_tokens"],
+                        "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                    },
+                    "timings": res["timings"],
+                })
+                return
+
+            # Streaming SSE response (OpenAI Responses API wire format for Codex)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            sse_q: queue.Queue = queue.Queue()
+
+            def _writer_loop():
+                while True:
+                    item = sse_q.get()
+                    if item is None:
+                        break
+                    try:
+                        self.wfile.write(item)
+                        self.wfile.flush()
+                    except Exception:
+                        break
+
+            writer_th = threading.Thread(target=_writer_loop, daemon=True)
+            writer_th.start()
+
+            def send_ev(ev_type: str, payload: dict):
+                line = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                sse_q.put(line)
+
+            send_ev("response.created", {
+                "type": "response.created",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "in_progress",
+                    "model": model_id,
+                    "output": [],
+                },
+            })
+
+            msg_started = {"v": False}
+
+            def on_piece(is_think: bool, txt: str):
+                if is_think or has_tools or not txt:
+                    return
+                if not msg_started["v"]:
+                    msg_started["v"] = True
+                    send_ev("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                    })
+                    send_ev("response.content_part.added", {
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                send_ev("response.output_text.delta", {
+                    "type": "response.output_text.delta",
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": txt,
+                })
+
+            res = rt.generate(prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking, images=images, on_piece=on_piece)
+
+            full_text = res["content"]
+            output_items = []
+            if full_text or not res["tool_calls"]:
+                if not msg_started["v"]:
+                    msg_started["v"] = True
+                    send_ev("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                    })
+                    send_ev("response.content_part.added", {
+                        "type": "response.content_part.added",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                    if full_text:
+                        send_ev("response.output_text.delta", {
+                            "type": "response.output_text.delta",
+                            "item_id": msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": full_text,
+                        })
+                part = {"type": "output_text", "text": full_text, "annotations": []}
+                item = {"id": msg_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]}
+                output_items.append(item)
+                send_ev("response.output_text.done", {
+                    "type": "response.output_text.done",
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": full_text,
+                })
+                send_ev("response.content_part.done", {
+                    "type": "response.content_part.done",
+                    "item_id": msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": part,
+                })
+                send_ev("response.output_item.done", {
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": item,
+                })
+
+            for tc in res["tool_calls"]:
+                fc_idx = len(output_items)
+                fc_item = {
+                    "id": f"fc_{uuid.uuid4().hex[:10]}",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": tc["id"],
+                    "name": tc["function"]["name"],
+                    "arguments": tc["function"]["arguments"],
+                }
+                output_items.append(fc_item)
+                send_ev("response.output_item.added", {
+                    "type": "response.output_item.added",
+                    "output_index": fc_idx,
+                    "item": {**fc_item, "status": "in_progress", "arguments": ""},
+                })
+                send_ev("response.function_call_arguments.done", {
+                    "type": "response.function_call_arguments.done",
+                    "item_id": fc_item["id"],
+                    "output_index": fc_idx,
+                    "arguments": fc_item["arguments"],
+                })
+                send_ev("response.output_item.done", {
+                    "type": "response.output_item.done",
+                    "output_index": fc_idx,
+                    "item": fc_item,
+                })
+
+            send_ev("response.completed", {
+                "type": "response.completed",
+                "response": {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created,
+                    "status": "completed",
+                    "model": model_id,
+                    "output": output_items,
+                    "output_text": full_text,
+                    "usage": {
+                        "input_tokens": res["prompt_tokens"],
+                        "input_tokens_details": {"cached_tokens": res["timings"]["cache_n"]},
+                        "output_tokens": res["completion_tokens"],
+                        "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                    },
+                    "timings": res["timings"],
+                },
+            })
             sse_q.put(None)
             writer_th.join(timeout=10)
 
