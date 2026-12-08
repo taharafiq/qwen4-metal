@@ -979,9 +979,87 @@ kernel void pf_qsa_idx_topk512_kernel(
     }
 }
 
-// 8x-GQA-Shared Causal FlashAttention -> F16 out_h ready for NAX!
-// Grid: (2, B, 1) (1 TG per kv_h = 8 Q heads share K/V in 8 KB SMEM -> 8x LESS KV DRAM BW!), TG: 256 (8 SGs)
+// Dense Causal FlashAttention (16-TG, 8x higher parallelism when KV fits in L2!) -> F16 out_h ready for NAX!
+// Grid: (16, B, 1), TG: 256 threads
 kernel void pf_qsa_flash_attn_f16_kernel(
+        const device float* q_in     [[buffer(0)]], // [B, 4096]
+        const device float* gate_in  [[buffer(1)]], // [B, 4096]
+        const device half*  k_cache  [[buffer(2)]],
+        const device half*  v_cache  [[buffer(3)]],
+        const device uint*  sel_blks [[buffer(4)]], // [B, 512]
+        device half*        out_h    [[buffer(5)]], // [B, 4096] FP16!
+        constant PFQSAParams& P      [[buffer(6)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sid  [[simdgroup_index_in_threadgroup]],
+        uint  lid  [[thread_index_in_simdgroup]]) {
+    threadgroup float s_m[8];
+    threadgroup float s_l[8];
+    threadgroup float s_o[8][256];
+
+    const uint h = tgid.x, b = tgid.y;
+    const uint seq_len = P.pos0 + b + 1;
+    const uint n_pool  = seq_len >> 2;
+    const bool use_sp  = (seq_len > 2048 && n_pool > 512);
+
+    const uint kv_h = h >> 3;
+    const device half* K_base = k_cache + (ulong)kv_h * P.max_seq * 256;
+    const device half* V_base = v_cache + (ulong)kv_h * P.max_seq * 256;
+    const device uint* sb     = sel_blks + (ulong)b * 512;
+
+    float q_reg[8], o_reg[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        q_reg[k] = q_in[(ulong)b * 4096 + h * 256 + lid + k * 32] * 0.0625f;
+        o_reg[k] = 0.0f;
+    }
+
+    float m_i = -1e30f, l_i = 0.0f;
+    uint total_items = use_sp ? (2048 + (seq_len - n_pool * 4)) : seq_len;
+
+    for (uint idx = sid; idx < total_items; idx += 8) {
+        uint t = use_sp ? ((idx < 2048) ? (sb[idx >> 2] * 4 + (idx & 3u)) : (n_pool * 4 + (idx - 2048))) : idx;
+        const device half* kt = K_base + (ulong)t * 256;
+        const device half* vt = V_base + (ulong)t * 256;
+
+        float score = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) score += q_reg[k] * float(kt[lid + k * 32]);
+        score = simd_sum(score);
+
+        float m_new = max(m_i, score);
+        float alpha = exp(m_i - m_new);
+        float p     = exp(score - m_new);
+        l_i = l_i * alpha + p;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) o_reg[k] = o_reg[k] * alpha + p * float(vt[lid + k * 32]);
+        m_i = m_new;
+    }
+
+    if (lid == 0) { s_m[sid] = m_i; s_l[sid] = l_i; }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) s_o[sid][lid + k * 32] = o_reg[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float g_max = -1e30f;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) g_max = max(g_max, s_m[s]);
+    float g_l = 0.0f, g_o = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s_l[s] > 0.0f) {
+            float w = exp(s_m[s] - g_max);
+            g_l += s_l[s] * w;
+            g_o += s_o[s][tid] * w;
+        }
+    }
+    float attn_val = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
+    out_h[(ulong)b * 4096 + h * 256 + tid] = half(attn_val * pf_sigmoid(gate_in[(ulong)b * 4096 + h * 256 + tid]));
+}
+
+// 8x-GQA-Shared Sparse Causal FlashAttention -> F16 out_h ready for NAX!
+// Grid: (2, B, 1) (1 TG per kv_h = 8 Q heads share K/V in 8 KB SMEM -> 8x LESS KV DRAM BW!), TG: 256 (8 SGs)
+kernel void pf_qsa_flash_attn_sp_f16_kernel(
         const device float* q_in     [[buffer(0)]], // [B, 4096]
         const device float* gate_in  [[buffer(1)]], // [B, 4096]
         const device half*  k_cache  [[buffer(2)]],

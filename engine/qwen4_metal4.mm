@@ -740,6 +740,7 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_pf_qsa_idx_score    = nil;
     id<MTLComputePipelineState> pso_pf_qsa_idx_topk512  = nil;
     id<MTLComputePipelineState> pso_pf_qsa_attn_f16     = nil;
+    id<MTLComputePipelineState> pso_pf_qsa_attn_sp_f16  = nil;
     id<MTLComputePipelineState> pso_pf_moe_topk_bucket  = nil;
     id<MTLComputePipelineState> pso_pf_moe_gather_x_h   = nil;
     id<MTLComputePipelineState> pso_pf_moe_gu_q4a_nax   = nil;
@@ -1150,6 +1151,7 @@ struct Qwen4Engine {
         pso_pf_qsa_idx_score    = make_pso_nax("pf_qsa_idx_score_kernel");
         pso_pf_qsa_idx_topk512  = make_pso_nax("pf_qsa_idx_topk512_kernel");
         pso_pf_qsa_attn_f16     = make_pso_nax("pf_qsa_flash_attn_f16_kernel");
+        pso_pf_qsa_attn_sp_f16  = make_pso_nax("pf_qsa_flash_attn_sp_f16_kernel");
         pso_pf_moe_topk_bucket  = make_pso_nax("pf_moe_topk_bucket_kernel");
         pso_pf_moe_gather_x_h   = make_pso_nax("pf_moe_gather_x_h_kernel");
         pso_pf_moe_gu_q4a_nax   = make_pso_nax("pf_moe_gu_q4a_nax_kernel");
@@ -2743,7 +2745,7 @@ struct Qwen4Engine {
                         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
 
-                    [enc setComputePipelineState:pso_pf_qsa_attn_f16];
+                    [enc setComputePipelineState:(any_sparse ? pso_pf_qsa_attn_sp_f16 : pso_pf_qsa_attn_f16)];
                     [enc setBuffer:buf_pf_qsa_q       offset:0 atIndex:0];
                     [enc setBuffer:buf_pf_qsa_gate    offset:0 atIndex:1];
                     [enc setBuffer:buf_qsa_k_cache[qi] offset:0 atIndex:2];
@@ -2751,7 +2753,7 @@ struct Qwen4Engine {
                     [enc setBuffer:buf_pf_qsa_sel     offset:0 atIndex:4];
                     [enc setBuffer:buf_pf_attn_h      offset:0 atIndex:5];
                     [enc setBytes:&qsa_p length:sizeof(PFQSAParams) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(any_sparse ? 2 : 16, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     encode_pf_gemm_q4a(enc, L.qsa_out, buf_pf_attn_h, buf_pf_proj_y, B);
                 }
@@ -4161,7 +4163,7 @@ int main(int argc, char** argv) {
                     [enc setBuffer:eng.buf_pf_qsa_sel offset:0 atIndex:4];
                     [enc setBuffer:eng.buf_pf_attn_h offset:0 atIndex:5];
                     [enc setBytes:&qp length:sizeof(PFQSAParams) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     eng.encode_pf_gemm_q4a(enc, L.qsa_out, eng.buf_pf_attn_h, eng.buf_pf_proj_y, B);
                 }
             });
