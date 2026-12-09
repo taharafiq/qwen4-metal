@@ -601,7 +601,7 @@ kernel void deltanet_ssm_norm_gate_kernel(
         const device float* ssm_a    [[buffer(2)]],
         const device float* ssm_dt   [[buffer(3)]],
         const device float* ssm_norm [[buffer(4)]],
-        device half*        ssm_M    [[buffer(5)]],
+        device float*       ssm_M    [[buffer(5)]],
         device float*       out_buf  [[buffer(6)]],
         uint hv  [[threadgroup_position_in_grid]],
         uint tid [[thread_position_in_threadgroup]], // 0..511
@@ -628,14 +628,14 @@ kernel void deltanet_ssm_norm_gate_kernel(
     float alpha  = qkvz_ba[12320 + hv];
     float g_exp  = exp(softplus_f(alpha + ssm_dt[hv]) * ssm_a[hv]);
 
-    device half* M = ssm_M + hv * 16384;
+    device float* M = ssm_M + hv * 16384;
 
-    // 1. Load 32 FP16 state elements ONCE into FP32 registers & compute partial pred
+    // 1. Load 32 FP32 state elements ONCE into FP32 registers & compute partial pred
     float m_reg[32];
     float pred_p = 0.0f;
     #pragma unroll
     for (uint k = 0; k < 32; ++k) {
-        float m = float(M[(i0 + k) * 128 + j]) * g_exp;
+        float m = M[(i0 + k) * 128 + j] * g_exp;
         m_reg[k] = m;
         pred_p += m * s_k[i0 + k];
     }
@@ -646,12 +646,12 @@ kernel void deltanet_ssm_norm_gate_kernel(
     float v_j = qkv_conv[4096 + hv * 128 + j];
     float delta_j = (v_j - pred) * beta_h;
 
-    // 2. Update in FP32 registers, write FP16 ONCE, compute partial out_j
+    // 2. Update in FP32 registers, write FP32 ONCE, compute partial out_j
     float out_p = 0.0f;
     #pragma unroll
     for (uint k = 0; k < 32; ++k) {
         float m = m_reg[k] + delta_j * s_k[i0 + k];
-        M[(i0 + k) * 128 + j] = half(m);
+        M[(i0 + k) * 128 + j] = m;
         out_p += m * s_q[i0 + k];
     }
     s_out[chunk][j] = out_p;

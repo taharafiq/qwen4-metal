@@ -909,7 +909,7 @@ struct Qwen4Engine {
     // Persistent Recurrent & KV State Buffers (active session slot; reset per sequence)
     id<MTLBuffer> buf_ple_conv_hist = nil;         // [9 * 8192] F32
     id<MTLBuffer> buf_dn_conv_hist[N_RECR] = {};   // [3 * 8192] F32 per DeltaNet layer
-    id<MTLBuffer> buf_dn_ssm_state[N_RECR] = {};   // [32 * 128 * 128] F16 = 1 MB per layer
+    id<MTLBuffer> buf_dn_ssm_state[N_RECR] = {};   // [32 * 128 * 128] F32 = 2 MB per layer (exact!)
     id<MTLBuffer> buf_qsa_k_cache[N_QSA]  = {};    // [2 * max_seq * 256] F16
     id<MTLBuffer> buf_qsa_v_cache[N_QSA]  = {};    // [2 * max_seq * 256] F16
     id<MTLBuffer> buf_qsa_ik_raw[N_QSA]   = {};    // [max_seq * 128] F16
@@ -949,6 +949,7 @@ struct Qwen4Engine {
     float    sample_top_p = 0.95f;
     uint32_t sample_top_k = 20u;
     float    sample_rep_pen = 1.0f;
+    float    sample_pres_pen = 0.0f;
     uint32_t sample_rep_window = 128u;
     uint32_t req_gen_start = 0u;
     std::mt19937 rng{std::random_device{}()};
@@ -1261,7 +1262,7 @@ struct Qwen4Engine {
         buf_ple_conv_snaps = mkbuf(MAX_B * 9 * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
         for (uint32_t i = 0; i < N_RECR; ++i) {
             buf_dn_conv_snaps[i] = mkbuf(MAX_B * 3 * 8192 * sizeof(float), MTLResourceStorageModePrivate);
-            buf_dn_ssm_work[i]   = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
+            buf_dn_ssm_work[i]   = mkbuf(32 * 128 * 128 * sizeof(float));
             buf_dn_replay[i]     = mkbuf(MAX_B * 6208 * sizeof(float), MTLResourceStorageModePrivate);
         }
         buf_last_h      = mkbuf(HC_DIM * sizeof(float)); // Shared for 0.03 ms checkpoint snap!
@@ -1326,7 +1327,7 @@ struct Qwen4Engine {
         buf_ple_conv_hist = mkbuf(9 * HC_DIM * sizeof(float));
         for (uint32_t i = 0; i < N_RECR; ++i) {
             buf_dn_conv_hist[i] = mkbuf(3 * 8192 * sizeof(float));
-            buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
+            buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(float));
         }
         for (uint32_t i = 0; i < N_QSA; ++i) {
             buf_qsa_k_cache[i] = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
@@ -1380,7 +1381,7 @@ struct Qwen4Engine {
         standby_slot.buf_ple_conv_hist = mkbuf(9 * HC_DIM * sizeof(float));
         for (uint32_t i = 0; i < N_RECR; ++i) {
             standby_slot.buf_dn_conv_hist[i] = mkbuf(3 * 8192 * sizeof(float));
-            standby_slot.buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(uint16_t));
+            standby_slot.buf_dn_ssm_state[i] = mkbuf(32 * 128 * 128 * sizeof(float));
         }
         for (uint32_t i = 0; i < N_QSA; ++i) {
             standby_slot.buf_qsa_k_cache[i] = mkbuf((size_t)2 * max_seq * 256 * sizeof(uint16_t));
@@ -1442,10 +1443,10 @@ struct Qwen4Engine {
             }
             if (all_same) return last;
         }
-        // Period P in [2..64]: >= 6 consecutive exact copies AND total span >= 30 tokens
-        uint32_t max_p = std::min<uint32_t>(64u, gen_len / 6u);
+        // Period P in [2..160]: >= 6 copies for short cycles (<16 toks, span >=30) or >= 4 copies for multi-line cycles (16..160 toks)
+        uint32_t max_p = std::min<uint32_t>(160u, gen_len / 4u);
         for (uint32_t p = 2; p <= max_p; ++p) {
-            uint32_t reps = (p < 5) ? ((30u + p - 1u) / p) : 6u;
+            uint32_t reps = (p < 5) ? ((30u + p - 1u) / p) : ((p < 16) ? 6u : 4u);
             uint32_t span = reps * p;
             if (span > gen_len) continue;
             bool match = true;
@@ -1457,7 +1458,7 @@ struct Qwen4Engine {
         return -1;
     }
 
-    // Build exact Top-K / Top-P / repeat-penalty probability distribution from Top-1024 Q8A shortlist (< 0.02 ms!).
+    // Build exact Top-K / Top-P / presence+repeat-penalty probability distribution from Top-1024 Q8A shortlist (< 0.02 ms!).
     void build_shortlist_dist(
             const uint32_t* c_ids,
             const float*    c_lgs,
@@ -1469,8 +1470,9 @@ struct Qwen4Engine {
         Cand buf[1024];
         uint32_t n = 0;
         const bool apply_rp = (sample_rep_pen > 1.0001f && hist_end > req_gen_start);
+        const bool apply_pp = (sample_pres_pen > 1e-5f && hist_end > req_gen_start);
         uint32_t w0 = 0;
-        if (apply_rp) {
+        if (apply_rp || apply_pp) {
             uint32_t gen_len = hist_end - req_gen_start;
             w0 = req_gen_start + (gen_len > sample_rep_window ? (gen_len - sample_rep_window) : 0);
         }
@@ -1478,10 +1480,11 @@ struct Qwen4Engine {
             int32_t id = (int32_t)c_ids[i];
             if (id == banned_tok) continue;
             float lg = c_lgs[i];
-            if (apply_rp) {
+            if (apply_rp || apply_pp) {
                 for (uint32_t j = w0; j < hist_end; ++j) {
                     if (tok_history[j] == id) {
-                        lg = (lg > 0.0f) ? (lg / sample_rep_pen) : (lg * sample_rep_pen);
+                        if (apply_rp) lg = (lg > 0.0f) ? (lg / sample_rep_pen) : (lg * sample_rep_pen);
+                        if (apply_pp) lg -= sample_pres_pen;
                         break;
                     }
                 }
@@ -2607,7 +2610,7 @@ struct Qwen4Engine {
 
         size_t dn_c_sz = 3 * 8192 * sizeof(float);
         ck.dn_conv.resize(N_RECR * dn_c_sz);
-        size_t dn_s_sz = 32 * 128 * 128 * sizeof(uint16_t);
+        size_t dn_s_sz = 32 * 128 * 128 * sizeof(float);
         ck.dn_ssm.resize(N_RECR * dn_s_sz);
         for (uint32_t ri = 0; ri < N_RECR; ++ri) {
             std::memcpy(ck.dn_conv.data() + ri * dn_c_sz, [buf_dn_conv_hist[ri] contents], dn_c_sz);
@@ -2652,7 +2655,7 @@ struct Qwen4Engine {
         std::memcpy([buf_ple_conv_hist contents], ck.ple_conv.data(), ple_sz);
 
         size_t dn_c_sz = 3 * 8192 * sizeof(float);
-        size_t dn_s_sz = 32 * 128 * 128 * sizeof(uint16_t);
+        size_t dn_s_sz = 32 * 128 * 128 * sizeof(float);
         for (uint32_t ri = 0; ri < N_RECR; ++ri) {
             std::memcpy([buf_dn_conv_hist[ri] contents], ck.dn_conv.data() + ri * dn_c_sz, dn_c_sz);
             std::memcpy([buf_dn_ssm_state[ri] contents], ck.dn_ssm.data()  + ri * dn_s_sz, dn_s_sz);
@@ -4300,13 +4303,14 @@ void qwen4_set_moe_topp(void* handle, float p_thresh, uint32_t k_min) {
     }
 }
 
-void qwen4_set_sampling(void* handle, float temp, float top_p, uint32_t top_k, float rep_penalty) {
+void qwen4_set_sampling(void* handle, float temp, float top_p, uint32_t top_k, float rep_penalty, float pres_penalty) {
     if (handle) {
         auto* e = static_cast<Qwen4Engine*>(handle);
-        e->sample_temp    = std::max(0.0f, temp);
-        e->sample_top_p   = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
-        e->sample_top_k   = top_k;
-        e->sample_rep_pen = std::max(1.0f, rep_penalty);
+        e->sample_temp     = std::max(0.0f, temp);
+        e->sample_top_p    = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
+        e->sample_top_k    = top_k;
+        e->sample_rep_pen  = std::max(1.0f, rep_penalty);
+        e->sample_pres_pen = std::max(0.0f, pres_penalty);
     }
 }
 

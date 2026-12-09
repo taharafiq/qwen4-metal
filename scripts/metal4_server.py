@@ -271,7 +271,7 @@ class Metal4Runtime:
         self.lib.qwen4_set_ngram.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.qwen4_set_moe_topp.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_uint32]
         self.lib.qwen4_set_sampling.argtypes = [
-            ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_uint32, ctypes.c_float
+            ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_uint32, ctypes.c_float, ctypes.c_float
         ]
         self.lib.qwen4_get_spec_stats.argtypes = [
             ctypes.c_void_p,
@@ -397,6 +397,7 @@ class Metal4Runtime:
         images: list[bytes] | None = None,
         on_piece=None,
         rep_penalty: float = 1.0,
+        pres_penalty: float = 0.0,
     ) -> dict[str, Any]:
         with self.lock:
             vision_ms = 0.0
@@ -474,6 +475,7 @@ class Metal4Runtime:
                 ctypes.c_float(top_p),
                 ctypes.c_uint32(max(0, top_k)),
                 ctypes.c_float(rep_penalty),
+                ctypes.c_float(pres_penalty),
             )
             next_tok = 0
             lm_mode = 2 if (temperature > 0.0 and not use_spec) else 1
@@ -733,7 +735,8 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             temperature = float(req.get("temperature", 0.0))
             top_p = float(req.get("top_p", 0.95 if temperature > 0.0 else 1.0))
             top_k = int(req.get("top_k", 20))
-            rep_penalty = float(req.get("repetition_penalty", 1.05 if temperature > 0.0 else 1.0))
+            rep_penalty = float(req.get("repetition_penalty", 1.0))
+            pres_penalty = float(req.get("presence_penalty", 0.0))
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -746,7 +749,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             if not stream:
                 res = rt.generate(
                     prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
-                    images=images, rep_penalty=rep_penalty,
+                    images=images, rep_penalty=rep_penalty, pres_penalty=pres_penalty,
                 )
                 msg: dict[str, Any] = {"role": "assistant", "content": res["content"]}
                 if res["reasoning"]:
@@ -813,7 +816,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 
             res = rt.generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
-                images=images, on_piece=on_piece, rep_penalty=rep_penalty,
+                images=images, on_piece=on_piece, rep_penalty=rep_penalty, pres_penalty=pres_penalty,
             )
 
             if has_tools:
@@ -860,6 +863,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
             top_k = int(req.get("top_k") if req.get("top_k") is not None else 20)
             rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else 1.0)
+            pres_penalty = float(req.get("presence_penalty") if req.get("presence_penalty") is not None else (0.3 if temperature > 0.0 else 0.0))
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -874,7 +878,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             if not stream:
                 res = rt.generate(
                     prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
-                    images=images, rep_penalty=rep_penalty,
+                    images=images, rep_penalty=rep_penalty, pres_penalty=pres_penalty,
                 )
                 full_text = res["content"]
                 output_items: list[dict[str, Any]] = []
@@ -981,7 +985,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
 
             res = rt.generate(
                 prompt_ids, max_tokens, temperature, top_p, top_k, in_thinking,
-                images=images, on_piece=on_piece, rep_penalty=rep_penalty,
+                images=images, on_piece=on_piece, rep_penalty=rep_penalty, pres_penalty=pres_penalty,
             )
 
             full_text = res["content"]

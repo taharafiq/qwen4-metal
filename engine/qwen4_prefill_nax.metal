@@ -529,7 +529,7 @@ kernel void pf_dn_ssm_fast_kernel(
         const device float* qkvz_ba  [[buffer(1)]], // [B, 12352]
         const device float* ssm_a    [[buffer(2)]],
         const device float* ssm_dt   [[buffer(3)]],
-        device half*        ssm_M    [[buffer(4)]], // [32, 128, 128] FP16 in/out
+        device float*       ssm_M    [[buffer(4)]], // [32, 128, 128] FP32 in/out (exact!)
         device float*       out_f32  [[buffer(5)]], // [B, 4096] FP32
         constant uint&      B        [[buffer(6)]],
         uint tg  [[threadgroup_position_in_grid]],
@@ -550,10 +550,10 @@ kernel void pf_dn_ssm_fast_kernel(
     const uint j     = jhalf * 64 + jl;  // 0..127
     const uint i0    = chunk * 32;
 
-    device half* M = ssm_M + hv * 16384;
+    device float* M = ssm_M + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M[(i0 + k) * 128 + j]);
+    for (uint k = 0; k < 32; ++k) m_reg[k] = M[(i0 + k) * 128 + j];
 
     const float a_h  = ssm_a[hv];
     const float dt_h = ssm_dt[hv];
@@ -618,7 +618,7 @@ kernel void pf_dn_ssm_fast_kernel(
     }
 
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = half(m_reg[k]);
+    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = m_reg[k];
 }
 
 // 100% 2D-Parallel Per-Head RMSNorm + Sigmoid(Z) -> FP16 out_h! Grid: (32, B, 1), TG: 128
@@ -649,7 +649,7 @@ kernel void pf_dn_ssm_norm_gate_f16_kernel(
         const device float* ssm_a    [[buffer(2)]],
         const device float* ssm_dt   [[buffer(3)]],
         const device float* ssm_norm [[buffer(4)]],
-        device half*        ssm_M    [[buffer(5)]], // [32, 128, 128] FP16 in/out
+        device float*       ssm_M    [[buffer(5)]], // [32, 128, 128] FP32 in/out (exact!)
         device half*        out_h    [[buffer(6)]], // [B, 4096] FP16 ready for NAX!
         constant uint&      B        [[buffer(7)]],
         uint hv  [[threadgroup_position_in_grid]],
@@ -667,10 +667,10 @@ kernel void pf_dn_ssm_norm_gate_f16_kernel(
     const uint j     = tid & 127;
     const uint i0    = chunk * 32;
 
-    device half* M = ssm_M + hv * 16384;
+    device float* M = ssm_M + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M[(i0 + k) * 128 + j]);
+    for (uint k = 0; k < 32; ++k) m_reg[k] = M[(i0 + k) * 128 + j];
 
     float a_h  = ssm_a[hv];
     float dt_h = ssm_dt[hv];
@@ -727,7 +727,7 @@ kernel void pf_dn_ssm_norm_gate_f16_kernel(
     }
 
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = half(m_reg[k]);
+    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = m_reg[k];
 }
 
 // ============================================================================

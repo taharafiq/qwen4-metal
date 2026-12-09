@@ -651,8 +651,8 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
         const device float* ssm_a    [[buffer(2)]],
         const device float* ssm_dt   [[buffer(3)]],
         const device float* ssm_norm [[buffer(4)]],
-        const device half*  ssm_in   [[buffer(5)]],
-        device half*        ssm_out  [[buffer(6)]],
+        const device float* ssm_in   [[buffer(5)]],
+        device float*       ssm_out  [[buffer(6)]],
         device float*       out_buf  [[buffer(7)]],
         device float*       rep_kvgb [[buffer(8)]],
         constant uint&      B        [[buffer(9)]],
@@ -671,10 +671,10 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
     const uint j     = tid & 127;
     const uint i0    = chunk * 32;
 
-    const device half* M_in = ssm_in + hv * 16384;
+    const device float* M_in = ssm_in + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M_in[(i0 + k) * 128 + j]);
+    for (uint k = 0; k < 32; ++k) m_reg[k] = M_in[(i0 + k) * 128 + j];
 
     float a_h  = ssm_a[hv];
     float dt_h = ssm_dt[hv];
@@ -741,14 +741,14 @@ kernel void deltanet_ssm_norm_gate_batch_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    device half* M_out = ssm_out + hv * 16384;
+    device float* M_out = ssm_out + hv * 16384;
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M_out[(i0 + k) * 128 + j] = half(m_reg[k]);
+    for (uint k = 0; k < 32; ++k) M_out[(i0 + k) * 128 + j] = m_reg[k];
 }
 
 kernel void deltanet_ssm_commit_kernel(
         const device float* rep_kvgb [[buffer(0)]],
-        device half*        ssm_M    [[buffer(1)]],
+        device float*       ssm_M    [[buffer(1)]],
         constant uint&      n_accept [[buffer(2)]],
         uint hv  [[threadgroup_position_in_grid]],
         uint tid [[thread_position_in_threadgroup]]) {
@@ -760,10 +760,10 @@ kernel void deltanet_ssm_commit_kernel(
     const uint j     = tid & 127;
     const uint i0    = chunk * 32;
 
-    device half* M = ssm_M + hv * 16384;
+    device float* M = ssm_M + hv * 16384;
     float m_reg[32];
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) m_reg[k] = float(M[(i0 + k) * 128 + j]);
+    for (uint k = 0; k < 32; ++k) m_reg[k] = M[(i0 + k) * 128 + j];
 
     for (uint b = 0; b < n_accept; ++b) {
         const device float* rep_b = rep_kvgb + b * 6208;
@@ -790,7 +790,7 @@ kernel void deltanet_ssm_commit_kernel(
     }
 
     #pragma unroll
-    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = half(m_reg[k]);
+    for (uint k = 0; k < 32; ++k) M[(i0 + k) * 128 + j] = m_reg[k];
 }
 
 // ============================================================================
