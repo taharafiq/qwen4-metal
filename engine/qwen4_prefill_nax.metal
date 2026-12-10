@@ -144,6 +144,77 @@ kernel void pf_gemm_q4a_nax_kernel(
     }
 }
 
+// Metal 4.0 NAX Lossless Q8A Dense GEMM (for UD-Q4_K_XL non-MoE Q8_0/BF16 layers!)
+static inline void unpack_q8a_32_h(const device char4* q, half sc, threadgroup half* dst) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        *(threadgroup half4*)(dst + i * 4) = half4(q[i]) * sc;
+    }
+}
+
+template<int BM_N>
+static inline void run_pf_gemm_q8a_nax(
+        const device char4* W_q,
+        const device half*  W_s,
+        device half*        X_h,
+        device float*       Y,
+        threadgroup half*   sh_W,
+        uint M, uint B, uint K, uint m0, uint b0, uint tid) {
+    const uint ng  = K >> 5;
+    const uint w_r = tid >> 1; // 0..63
+    const uint w_c = tid & 1u; // 0..1 (2 groups of 32 = 64 K)
+    const uint rr  = min(m0 + w_r, M - 1);
+
+    auto gX = tensor<device half, dextents<int, 2>, tensor_inline>(X_h, dextents<int, 2>(int(K), int(B)));
+    auto tW = tensor<threadgroup half, extents<int, 64, 64>, tensor_inline>(sh_W, extents<int, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(BM_N, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mX0 = gX.slice(0, int(b0));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    for (uint ig0 = 0; ig0 < ng; ig0 += 2) {
+        ulong idx = (ulong)rr * ng + ig0 + w_c;
+        unpack_q8a_32_h(W_q + idx * 8, W_s[idx], sh_W + w_r * 64 + w_c * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto mX = gX.slice(int(ig0 * 32), int(b0));
+        op.run(mX, tW, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto gY = tensor<device float, dextents<int, 2>, tensor_inline>(Y, dextents<int, 2>(int(M), int(B)));
+    auto mY = gY.slice(int(m0), int(b0));
+    cT.store(mY);
+}
+
+kernel void pf_gemm_q8a_nax_kernel(
+        const device char4* W_q [[buffer(0)]],
+        const device half*  W_s [[buffer(1)]],
+        device half*        X_h [[buffer(2)]],
+        device float*       Y   [[buffer(3)]],
+        constant PFGemmParams& P [[buffer(4)]],
+        uint3 tgp [[threadgroup_position_in_grid]],
+        uint  tid [[thread_index_in_threadgroup]]) {
+    const uint m0 = tgp.x * 64;
+    const uint b0 = tgp.y * 64;
+    if (m0 >= P.M || b0 >= P.B) return;
+    const uint b_rem = min(64u, P.B - b0);
+    threadgroup half sh_W[64 * 64];
+
+    if (b_rem <= 16) {
+        run_pf_gemm_q8a_nax<16>(W_q, W_s, X_h, Y, sh_W, P.M, P.B, P.K, m0, b0, tid);
+    } else if (b_rem <= 32) {
+        run_pf_gemm_q8a_nax<32>(W_q, W_s, X_h, Y, sh_W, P.M, P.B, P.K, m0, b0, tid);
+    } else {
+        run_pf_gemm_q8a_nax<64>(W_q, W_s, X_h, Y, sh_W, P.M, P.B, P.K, m0, b0, tid);
+    }
+}
+
 // FP16 NAX GEMM for MoE Router [256, 2048] + Shared Gate [1, 2048] -> logits[B, 257]
 template<int BM_N>
 static inline void run_pf_router_f16_nax(
@@ -338,6 +409,83 @@ kernel void pf_hc_up_q4a_nax_kernel(
     if (b_rem <= 16)      run_pf_hc_up_nax<16>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
     else if (b_rem <= 32) run_pf_hc_up_nax<32>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
     else                  run_pf_hc_up_nax<64>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
+}
+
+template<int BM_N>
+static inline void run_pf_hc_up_q8a_nax(
+        const device char4* W_q,
+        const device half*  W_s,
+        device half*        lo_h,
+        const device float* xn,
+        device float*       mixed,
+        device half*        mixed_h,
+        threadgroup float*  sh_G,
+        uint B, uint j0, uint b0, uint b_rem, uint tid) {
+    threadgroup half* sh_W = (threadgroup half*)sh_G;
+    const uint w_r = tid >> 1;
+    const uint w_c = tid & 1u;
+    const uint rr  = j0 * 4 + w_r;
+
+    auto gX = tensor<device half, dextents<int, 2>, tensor_inline>(lo_h, dextents<int, 2>(256, int(B)));
+    auto tW = tensor<threadgroup half, extents<int, 64, 64>, tensor_inline>(sh_W, extents<int, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(BM_N, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mX0 = gX.slice(0, int(b0));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    for (uint ig0 = 0; ig0 < 8; ig0 += 2) {
+        ulong idx = (ulong)rr * 8 + ig0 + w_c;
+        unpack_q8a_32_h(W_q + idx * 8, W_s[idx], sh_W + w_r * 64 + w_c * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto mX = gX.slice(int(ig0 * 32), int(b0));
+        op.run(mX, tW, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto tG = tensor<threadgroup float, extents<int, 64, BM_N>, tensor_inline>(sh_G, extents<int, 64, BM_N>());
+    cT.store(tG);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r = tid & 15u;
+    const uint j = j0 + r;
+    for (uint t = (tid >> 4); t < b_rem; t += 8) {
+        uint b = b0 + t;
+        const threadgroup float* g = sh_G + t * 64 + r * 4;
+        const device float* x = xn + (ulong)b * 8192 + j;
+        float s = x[0 * 2048] * pf_sigmoid(g[0])
+                + x[1 * 2048] * pf_sigmoid(g[1])
+                + x[2 * 2048] * pf_sigmoid(g[2])
+                + x[3 * 2048] * pf_sigmoid(g[3]);
+        float m = s * 0.25f;
+        mixed[(ulong)b * 2048 + j]   = m;
+        mixed_h[(ulong)b * 2048 + j] = half(m);
+    }
+}
+
+kernel void pf_hc_up_q8a_nax_kernel(
+        const device char4* W_q     [[buffer(0)]],
+        const device half*  W_s     [[buffer(1)]],
+        device half*        lo_h    [[buffer(2)]],
+        const device float* xn      [[buffer(3)]],
+        device float*       mixed   [[buffer(4)]],
+        device half*        mixed_h [[buffer(5)]],
+        constant uint&      B       [[buffer(6)]],
+        uint3 tgp [[threadgroup_position_in_grid]],
+        uint  tid [[thread_index_in_threadgroup]]) {
+    const uint j0 = tgp.x * 16;
+    const uint b0 = tgp.y * 64;
+    if (j0 >= 2048 || b0 >= B) return;
+    const uint b_rem = min(64u, B - b0);
+    threadgroup float sh_G[64 * 64];
+    if (b_rem <= 16)      run_pf_hc_up_q8a_nax<16>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
+    else if (b_rem <= 32) run_pf_hc_up_q8a_nax<32>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
+    else                  run_pf_hc_up_q8a_nax<64>(W_q, W_s, lo_h, xn, mixed, mixed_h, sh_G, B, j0, b0, b_rem, tid);
 }
 
 // Grid: (2048/64 = 32, B, 1), TG: 64 threads -> applies sigmoid(gates[b, j*4+c]) * xn[b, c, j]
@@ -1376,6 +1524,66 @@ kernel void pf_moe_dn_q4a_nax_kernel(
     if (t_rem <= 16)      run_pf_moe_dn_nax<16>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
     else if (t_rem <= 32) run_pf_moe_dn_nax<32>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
     else                  run_pf_moe_dn_nax<64>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
+}
+
+template<int BM_T>
+static inline void run_pf_moe_dn_q8a_nax(
+        const device char4* Wd_q, const device half* Wd_s,
+        device half* H_pack, device float* Y_pack,
+        threadgroup half* sh_W,
+        uint eid, uint base_off, uint t_rem, uint row0, uint tid) {
+    const uint w_r = tid >> 1; // 0..63
+    const uint w_c = tid & 1u; // 0..1 (2 groups of 32 = 64 K)
+    const ulong erow = (ulong)eid * 2048 + (row0 + w_r);
+
+    auto gH = tensor<device half, dextents<int, 2>, tensor_inline>(
+        H_pack + (ulong)base_off * 512, dextents<int, 2>(512, int(t_rem)));
+    auto tW = tensor<threadgroup half, extents<int, 64, 64>, tensor_inline>(sh_W, extents<int, 64, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(BM_T, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mH0 = gH.slice(0, 0);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(mH0), decltype(tW), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    for (uint ig0 = 0; ig0 < 16; ig0 += 2) {
+        ulong idx = erow * 16 + ig0 + w_c;
+        unpack_q8a_32_h(Wd_q + idx * 8, Wd_s[idx], sh_W + w_r * 64 + w_c * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto mH = gH.slice(int(ig0 * 32), 0);
+        op.run(mH, tW, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto gY = tensor<device float, dextents<int, 2>, tensor_inline>(
+        Y_pack + (ulong)base_off * 2048, dextents<int, 2>(2048, int(t_rem)));
+    auto mY = gY.slice(int(row0), 0);
+    cT.store(mY);
+}
+
+kernel void pf_moe_dn_q8a_nax_kernel(
+        const device char4*      Wd_q   [[buffer(0)]],
+        const device half*       Wd_s   [[buffer(1)]],
+        device half*             H_pack [[buffer(2)]],
+        device float*            Y_pack [[buffer(3)]],
+        const device PFMoeGroup* grp    [[buffer(4)]],
+        uint2 tgp [[threadgroup_position_in_grid]],
+        uint  tid [[thread_index_in_threadgroup]]) {
+    uint tile = tgp.y;
+    if (tile >= grp->n_tiles) return;
+    uint row0     = tgp.x * 64;
+    uint eid      = grp->tile_eid[tile];
+    uint base_off = grp->tile_off[tile];
+    uint t_rem    = grp->tile_cnt[tile];
+    threadgroup half sh_W[64 * 64]; // 8 KB
+
+    if (t_rem <= 16)      run_pf_moe_dn_q8a_nax<16>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
+    else if (t_rem <= 32) run_pf_moe_dn_q8a_nax<32>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
+    else                  run_pf_moe_dn_q8a_nax<64>(Wd_q, Wd_s, H_pack, Y_pack, sh_W, eid, base_off, t_rem, row0, tid);
 }
 
 // Shared Expert SiLU(gate)*up -> half [B, 512]: Grid (512/64 = 8, B, 1), TG: 64

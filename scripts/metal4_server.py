@@ -731,12 +731,12 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             if effort in ("none", "off"):
                 effort = "off"
 
-            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
-            temperature = float(req.get("temperature", 0.0))
-            top_p = float(req.get("top_p", 0.95 if temperature > 0.0 else 1.0))
-            top_k = int(req.get("top_k", 20))
-            rep_penalty = float(req.get("repetition_penalty", 1.0))
-            pres_penalty = float(req.get("presence_penalty", 0.0))
+            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 16384)
+            temperature = float(req.get("temperature") if req.get("temperature") is not None else 1.0)
+            top_p = float(req.get("top_p") if req.get("top_p") is not None else (0.95 if temperature > 0.0 else 1.0))
+            top_k = int(req.get("top_k") if req.get("top_k") is not None else 20)
+            rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else 1.0)
+            pres_penalty = float(req.get("presence_penalty") if req.get("presence_penalty") is not None else 0.0)
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -863,7 +863,7 @@ def make_handler(rt: Metal4Runtime, model_id: str):
             top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
             top_k = int(req.get("top_k") if req.get("top_k") is not None else 20)
             rep_penalty = float(req.get("repetition_penalty") if req.get("repetition_penalty") is not None else 1.0)
-            pres_penalty = float(req.get("presence_penalty") if req.get("presence_penalty") is not None else (0.3 if temperature > 0.0 else 0.0))
+            pres_penalty = float(req.get("presence_penalty") if req.get("presence_penalty") is not None else 0.0)
             stream = bool(req.get("stream", False))
 
             images = extract_message_images(messages)
@@ -1094,8 +1094,8 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--mmproj", default=DEFAULT_MMPROJ)
     ap.add_argument("--no-vision", action="store_true")
-    ap.add_argument("--quant", default="q4a_lm8",
-                    choices=["q8a", "q4a_lm8", "q4a", "q4a_moelm2", "q4a_moemix", "q4a_moelm3"])
+    ap.add_argument("--quant", default="q4a_ud",
+                    choices=["q8a", "q4a_ud", "q4a_lm8", "q4a", "q4a_moelm2", "q4a_moemix", "q4a_moelm3"])
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--port", type=int, default=8004)
     ap.add_argument("--host", default="127.0.0.1")

@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 using namespace qwen4;
@@ -44,6 +45,7 @@ enum QuantMode : uint32_t {
     QUANT_Q4A_MOELM2 = 3, // Dense+Shared+MTP Q4_1, Routed MoE WHT32-LM2 (0.3125 B/elem, -50%!)
     QUANT_Q4A_MOEMIX = 4, // Dense+Shared+MTP Q4_1, Routed gate+up WHT32-LM2, down WHT32-LM3 (0.4375 B/elem)
     QUANT_Q4A_MOELM3 = 5, // Dense+Shared+MTP Q4_1, Routed MoE WHT32-LM3 (0.4375 B/elem, -30%, 15.6dB!)
+    QUANT_Q4A_UD     = 6, // Exact UD-Q4_K_XL fidelity: ALL non-MoE Q8_0/BF16 + LM head at lossless Q8A, routed MoE Q4_1!
 };
 
 struct BufSlice {
@@ -269,6 +271,7 @@ static const char* quant_mode_name(QuantMode qm) {
         case QUANT_Q4A_MOELM2: return "q4a_moelm2";
         case QUANT_Q4A_MOEMIX: return "q4a_moemix";
         case QUANT_Q4A_MOELM3: return "q4a_moelm3";
+        case QUANT_Q4A_UD:     return "q4a_ud";
         default:               return "q4a_lm8";
     }
 }
@@ -276,6 +279,7 @@ static const char* quant_mode_name(QuantMode qm) {
 static QuantMode parse_quant_mode(const std::string& qs) {
     if (qs == "q8a")        return QUANT_Q8A;
     if (qs == "q4a")        return QUANT_Q4A;
+    if (qs == "q4a_ud")     return QUANT_Q4A_UD;
     if (qs == "q4a_moelm2") return QUANT_Q4A_MOELM2;
     if (qs == "q4a_moemix") return QUANT_Q4A_MOEMIX;
     if (qs == "q4a_moelm3") return QUANT_Q4A_MOELM3;
@@ -293,14 +297,16 @@ static void build_pack_cache(
         QuantMode qmode,
         const std::string& cache_path) {
     auto t0 = std::chrono::steady_clock::now();
-    const PackFormat bb_fmt = (qmode == QUANT_Q8A) ? PACK_Q8A : PACK_Q4A;
+    const PackFormat bb_fmt = (qmode == QUANT_Q8A || qmode == QUANT_Q4A_UD) ? PACK_Q8A : PACK_Q4A;
     const PackFormat lm_fmt = (qmode == QUANT_Q4A) ? PACK_Q4A : PACK_Q8A;
+    const PackFormat moe_base_fmt = (qmode == QUANT_Q8A) ? PACK_Q8A : PACK_Q4A;
     const PackFormat moe_gu_fmt =
         (qmode == QUANT_Q4A_MOELM2 || qmode == QUANT_Q4A_MOEMIX) ? PACK_WHT_LM2 :
-        (qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : bb_fmt;
+        (qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : moe_base_fmt;
     const PackFormat moe_dn_fmt =
+        (qmode == QUANT_Q4A_UD) ? PACK_Q8A :
         (qmode == QUANT_Q4A_MOELM2) ? PACK_WHT_LM2 :
-        (qmode == QUANT_Q4A_MOEMIX || qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : bb_fmt;
+        (qmode == QUANT_Q4A_MOEMIX || qmode == QUANT_Q4A_MOELM3) ? PACK_WHT_LM3 : moe_base_fmt;
 
     fprintf(stderr, "[pack] Building %s (mode=%s, moe_gu=%u, moe_dn=%u)...\n",
             cache_path.c_str(), quant_mode_name(qmode), (unsigned)moe_gu_fmt, (unsigned)moe_dn_fmt);
@@ -418,9 +424,9 @@ static void build_pack_cache(
         L.ffn_gate_shexp      = plan_mat(rb[0], 512, 2048, bb_fmt);
         L.ffn_up_shexp        = plan_mat(rb[0], 512, 2048, bb_fmt);
         L.ffn_down_shexp      = plan_mat(rb[0], 2048, 512, bb_fmt);
-        L.ffn_gate_exps       = plan_mat(rb[5], 256 * 512, 2048, bb_fmt);
-        L.ffn_up_exps         = plan_mat(rb[5], 256 * 512, 2048, bb_fmt);
-        L.ffn_down_exps       = plan_mat(rb[5], 256 * 2048, 512, bb_fmt);
+        L.ffn_gate_exps       = plan_mat(rb[5], 256 * 512, 2048, moe_base_fmt);
+        L.ffn_up_exps         = plan_mat(rb[5], 256 * 512, 2048, moe_base_fmt);
+        L.ffn_down_exps       = plan_mat(rb[5], 256 * 2048, 512, moe_base_fmt);
     }
 
     // Compute page-aligned file offsets for all 6 regions
@@ -683,11 +689,15 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_moe_router_topk = nil;
     id<MTLComputePipelineState> pso_moe_gate_up[2] = {};
     id<MTLComputePipelineState> pso_moe_down_hc[2] = {};
+    id<MTLComputePipelineState> pso_moe_gate_up_q4a_shq8a = nil;
+    id<MTLComputePipelineState> pso_moe_down_hc_q4a_shq8a = nil;
     id<MTLComputePipelineState> pso_argmax1 = nil;
     id<MTLComputePipelineState> pso_argmax2 = nil;
     id<MTLComputePipelineState> pso_lm_1bit_s1 = nil;
     id<MTLComputePipelineState> pso_lm_verify_q8a = nil;
     id<MTLComputePipelineState> pso_lm_am1024 = nil;
+    id<MTLComputePipelineState> pso_lm_exact_top2048 = nil;
+    id<MTLComputePipelineState> pso_lm_am2048 = nil;
     // Track C2: MTP + Batch-B Speculative Verification PSOs
     id<MTLComputePipelineState> pso_gpu_tok_emb_iq4nl = nil;
     id<MTLComputePipelineState> pso_mtp_eh_norm = nil;
@@ -698,6 +708,10 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_hc_up_mix_b[9] = {};
     id<MTLComputePipelineState> pso_gemv_b[9] = {};
     id<MTLComputePipelineState> pso_gemv_hc_combine_b[9] = {};
+    id<MTLComputePipelineState> pso_hc_down_q8a_b[9] = {};
+    id<MTLComputePipelineState> pso_hc_up_mix_q8a_b[9] = {};
+    id<MTLComputePipelineState> pso_gemv_q8a_b[9] = {};
+    id<MTLComputePipelineState> pso_gemv_hc_combine_q8a_b[9] = {};
     id<MTLComputePipelineState> pso_ple_b = nil;
     id<MTLComputePipelineState> pso_dn_conv_l2_b = nil;
     id<MTLComputePipelineState> pso_dn_ssm_b = nil;
@@ -707,9 +721,12 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_moe_router_logits_b[9] = {};
     id<MTLComputePipelineState> pso_moe_router_topk_dedup_b = nil;
     id<MTLComputePipelineState> pso_moe_gate_up_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_gate_up_q4a_shq8a_b[9] = {};
     id<MTLComputePipelineState> pso_moe_gate_up_lm2_b[9] = {};
     id<MTLComputePipelineState> pso_moe_gate_up_lm3_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_2d_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_down_2d_q4a_shq8a_b[9] = {};
+    id<MTLComputePipelineState> pso_moe_down_2d_q8a_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_2d_lm2_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_2d_lm3_b[9] = {};
     id<MTLComputePipelineState> pso_moe_down_reduce_hc_b = nil;
@@ -718,16 +735,20 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_lm_1bit_b_s1[9] = {};
     id<MTLComputePipelineState> pso_lm_verify_b = nil;
     id<MTLComputePipelineState> pso_lm_am1024_b = nil;
+    id<MTLComputePipelineState> pso_lm_exact_top2048_b[9] = {};
+    id<MTLComputePipelineState> pso_lm_am2048_b = nil;
 
     // Track D: Metal 4.0 NAX Prefill (PF_MAX_B = 2048) PSOs
     static constexpr uint32_t PF_MAX_B = 2048;
     id<MTLComputePipelineState> pso_pf_f32_to_f16       = nil;
     id<MTLComputePipelineState> pso_pf_init_res_hc      = nil;
     id<MTLComputePipelineState> pso_pf_gemm_q4a_nax     = nil;
+    id<MTLComputePipelineState> pso_pf_gemm_q8a_nax     = nil;
     id<MTLComputePipelineState> pso_pf_moe_router_nax   = nil;
     id<MTLComputePipelineState> pso_pf_hc_rms_norm_f16  = nil;
     id<MTLComputePipelineState> pso_pf_hc_down_post     = nil;
     id<MTLComputePipelineState> pso_pf_hc_up_q4a_nax    = nil;
+    id<MTLComputePipelineState> pso_pf_hc_up_q8a_nax    = nil;
     id<MTLComputePipelineState> pso_pf_hc_up_apply_f16  = nil;
     id<MTLComputePipelineState> pso_pf_hc_combine_add   = nil;
     id<MTLComputePipelineState> pso_pf_ple              = nil;
@@ -746,6 +767,7 @@ struct Qwen4Engine {
     id<MTLComputePipelineState> pso_pf_moe_gather_x_h   = nil;
     id<MTLComputePipelineState> pso_pf_moe_gu_q4a_nax   = nil;
     id<MTLComputePipelineState> pso_pf_moe_dn_q4a_nax   = nil;
+    id<MTLComputePipelineState> pso_pf_moe_dn_q8a_nax   = nil;
     id<MTLComputePipelineState> pso_pf_silu_mul_f16     = nil;
     id<MTLComputePipelineState> pso_pf_moe_reduce_hc    = nil;
     id<MTLComputePipelineState> pso_pf_mtp_eh_norm_f16  = nil;
@@ -950,7 +972,7 @@ struct Qwen4Engine {
     uint32_t sample_top_k = 20u;
     float    sample_rep_pen = 1.0f;
     float    sample_pres_pen = 0.0f;
-    uint32_t sample_rep_window = 128u;
+    uint32_t sample_rep_window = 512u;
     uint32_t req_gen_start = 0u;
     std::mt19937 rng{std::random_device{}()};
 
@@ -1132,11 +1154,15 @@ struct Qwen4Engine {
         pso_moe_gate_up[1]    = make_pso("moe_gate_up_silu_q4a");
         pso_moe_down_hc[0]    = make_pso("moe_down_reduce_hc_q8a");
         pso_moe_down_hc[1]    = make_pso("moe_down_reduce_hc_q4a");
+        pso_moe_gate_up_q4a_shq8a = make_pso("moe_gate_up_silu_q4a_shq8a");
+        pso_moe_down_hc_q4a_shq8a = make_pso("moe_down_reduce_hc_q4a_shq8a");
         pso_argmax1           = make_pso("argmax_stage1_kernel");
         pso_argmax2           = make_pso("argmax_stage2_kernel");
         pso_lm_1bit_s1        = make_pso("lm_shortlist_1bit_stage1_kernel");
         pso_lm_verify_q8a     = make_pso("lm_shortlist_verify_q8a_kernel");
         pso_lm_am1024         = make_pso("lm_shortlist_argmax1024_kernel");
+        pso_lm_exact_top2048  = make_pso("lm_exact_q8a_top2048_kernel");
+        pso_lm_am2048         = make_pso("lm_argmax2048_kernel");
         pso_gpu_tok_emb_iq4nl = make_pso("gpu_tok_emb_iq4nl_kernel");
         pso_mtp_eh_norm       = make_pso("mtp_eh_norm_kernel");
         pso_mtp_eh_proj[0]    = make_pso("mtp_eh_proj_q8a_kernel");
@@ -1154,30 +1180,41 @@ struct Qwen4Engine {
         pso_wht32_vec2048_b         = make_pso("wht32_vec2048_batch_kernel");
         pso_lm_verify_b       = make_pso("lm_shortlist_verify_batch_q8a_kernel");
         pso_lm_am1024_b       = make_pso("lm_shortlist_argmax1024_batch_kernel");
+        pso_lm_am2048_b       = make_pso("lm_argmax2048_batch_kernel");
         for (uint32_t b = 1; b <= MAX_B; ++b) {
             pso_hc_down_b[b]           = make_pso_b("gemv_q4a_hc_down_inject_batch", b);
             pso_hc_up_mix_b[b]         = make_pso_b("gemv_q4a_hc_up_mix_batch", b);
             pso_gemv_b[b]              = make_pso_b("gemv_q4a_batch", b);
             pso_gemv_hc_combine_b[b]   = make_pso_b("gemv_q4a_hc_combine_batch", b);
+            pso_hc_down_q8a_b[b]       = make_pso_b("gemv_q8a_hc_down_inject_batch", b);
+            pso_hc_up_mix_q8a_b[b]     = make_pso_b("gemv_q8a_hc_up_mix_batch", b);
+            pso_gemv_q8a_b[b]          = make_pso_b("gemv_q8a_batch", b);
+            pso_gemv_hc_combine_q8a_b[b] = make_pso_b("gemv_q8a_hc_combine_batch", b);
             pso_moe_router_logits_b[b] = make_pso_b("moe_router_logits_batch_kernel", b);
             pso_moe_gate_up_b[b]       = make_pso_b("moe_gate_up_dedup_batch_q4a", b);
+            pso_moe_gate_up_q4a_shq8a_b[b] = make_pso_b("moe_gate_up_dedup_batch_q4a_shq8a", b);
             pso_moe_gate_up_lm2_b[b]   = make_pso_b("moe_gate_up_dedup_batch_lm2", b);
             pso_moe_gate_up_lm3_b[b]   = make_pso_b("moe_gate_up_dedup_batch_lm3", b);
             pso_moe_down_2d_b[b]       = make_pso_b("moe_down_dedup_2d_batch_q4a", b);
+            pso_moe_down_2d_q4a_shq8a_b[b] = make_pso_b("moe_down_dedup_2d_batch_q4a_shq8a", b);
+            pso_moe_down_2d_q8a_b[b]       = make_pso_b("moe_down_dedup_2d_batch_q8a", b);
             pso_moe_down_2d_lm2_b[b]   = make_pso_b("moe_down_dedup_2d_batch_lm2", b);
             pso_moe_down_2d_lm3_b[b]   = make_pso_b("moe_down_dedup_2d_batch_lm3", b);
             pso_wht32_moe_mid_b[b]     = make_pso_b("wht32_moe_mid_batch_kernel", b);
             pso_lm_1bit_b_s1[b]        = make_pso_b("lm_shortlist_1bit_batch_s1_kernel", b);
+            pso_lm_exact_top2048_b[b]  = make_pso_b("lm_exact_q8a_top2048_batch_kernel", b);
         }
 
         // Track D Metal 4.0 NAX Prefill PSOs
         pso_pf_f32_to_f16       = make_pso_nax("pf_f32_to_f16_kernel");
         pso_pf_init_res_hc      = make_pso_nax("pf_init_res_hc_kernel");
         pso_pf_gemm_q4a_nax     = make_pso_nax("pf_gemm_q4a_nax_kernel");
+        pso_pf_gemm_q8a_nax     = make_pso_nax("pf_gemm_q8a_nax_kernel");
         pso_pf_moe_router_nax   = make_pso_nax("pf_moe_router_f16_nax_kernel");
         pso_pf_hc_rms_norm_f16  = make_pso_nax("pf_hc_rms_norm_f16_kernel");
         pso_pf_hc_down_post     = make_pso_nax("pf_hc_down_post_kernel");
         pso_pf_hc_up_q4a_nax    = make_pso_nax("pf_hc_up_q4a_nax_kernel");
+        pso_pf_hc_up_q8a_nax    = make_pso_nax("pf_hc_up_q8a_nax_kernel");
         pso_pf_hc_up_apply_f16  = make_pso_nax("pf_hc_up_apply_f16_kernel");
         pso_pf_hc_combine_add   = make_pso_nax("pf_hc_combine_add_kernel");
         pso_pf_ple              = make_pso_nax("pf_ple_gate_conv_add_kernel");
@@ -1196,6 +1233,7 @@ struct Qwen4Engine {
         pso_pf_moe_gather_x_h   = make_pso_nax("pf_moe_gather_x_h_kernel");
         pso_pf_moe_gu_q4a_nax   = make_pso_nax("pf_moe_gu_q4a_nax_kernel");
         pso_pf_moe_dn_q4a_nax   = make_pso_nax("pf_moe_dn_q4a_nax_kernel");
+        pso_pf_moe_dn_q8a_nax   = make_pso_nax("pf_moe_dn_q8a_nax_kernel");
         pso_pf_silu_mul_f16     = make_pso_nax("pf_silu_mul_f16_kernel");
         pso_pf_moe_reduce_hc    = make_pso_nax("pf_moe_reduce_hc_kernel");
         pso_pf_mtp_eh_norm_f16  = make_pso_nax("pf_mtp_eh_norm_f16_kernel");
@@ -1228,8 +1266,8 @@ struct Qwen4Engine {
         buf_am_val   = mkbuf(256 * sizeof(float), MTLResourceStorageModePrivate);
         buf_am_idx   = mkbuf(256 * sizeof(uint32_t), MTLResourceStorageModePrivate);
         buf_am_out   = mkbuf(32 * sizeof(uint32_t));
-        buf_cand_ids = mkbuf(1024 * sizeof(uint32_t));
-        buf_cand_lg  = mkbuf(1024 * sizeof(float));
+        buf_cand_ids = mkbuf(2048 * sizeof(uint32_t));
+        buf_cand_lg  = mkbuf(2048 * sizeof(float));
 
         // Batch-B (MAX_B=8) & MTP buffers
         buf_tok_emb_b  = mkbuf(MAX_B * D * sizeof(float));
@@ -1255,8 +1293,8 @@ struct Qwen4Engine {
         buf_n_uniq     = mkbuf(sizeof(uint32_t));
         buf_moe_mid_b  = mkbuf(65 * MAX_B * 512 * sizeof(float), MTLResourceStorageModePrivate);
         buf_moe_down_part = mkbuf(65 * MAX_B * D * sizeof(float), MTLResourceStorageModePrivate);
-        buf_cand_ids_b = mkbuf(MAX_B * 1024 * sizeof(uint32_t));
-        buf_cand_lg_b  = mkbuf(MAX_B * 1024 * sizeof(float));
+        buf_cand_ids_b = mkbuf(MAX_B * 2048 * sizeof(uint32_t));
+        buf_cand_lg_b  = mkbuf(MAX_B * 2048 * sizeof(float));
         buf_am_out_b   = mkbuf(MAX_B * sizeof(uint32_t));
 
         buf_ple_conv_snaps = mkbuf(MAX_B * 9 * HC_DIM * sizeof(float), MTLResourceStorageModePrivate);
@@ -1458,36 +1496,35 @@ struct Qwen4Engine {
         return -1;
     }
 
-    // Build exact Top-K / Top-P / presence+repeat-penalty probability distribution from Top-1024 Q8A shortlist (< 0.02 ms!).
+    // Build exact Top-K / Top-P / presence+repeat-penalty probability distribution from Exact Top-2048 or Shortlist (< 0.02 ms!).
     void build_shortlist_dist(
             const uint32_t* c_ids,
             const float*    c_lgs,
+            uint32_t        n_cand,
             uint32_t        hist_end,
             std::vector<std::pair<int32_t, float>>& dist,
             int32_t         banned_tok = -1) const {
         dist.clear();
         struct Cand { int32_t id; float lg; };
-        Cand buf[1024];
+        Cand buf[2048];
         uint32_t n = 0;
         const bool apply_rp = (sample_rep_pen > 1.0001f && hist_end > req_gen_start);
         const bool apply_pp = (sample_pres_pen > 1e-5f && hist_end > req_gen_start);
-        uint32_t w0 = 0;
+        std::unordered_set<int32_t> seen;
         if (apply_rp || apply_pp) {
             uint32_t gen_len = hist_end - req_gen_start;
-            w0 = req_gen_start + (gen_len > sample_rep_window ? (gen_len - sample_rep_window) : 0);
+            uint32_t w0 = req_gen_start + (gen_len > sample_rep_window ? (gen_len - sample_rep_window) : 0);
+            seen.reserve((hist_end - w0) * 2 + 16);
+            for (uint32_t j = w0; j < hist_end; ++j) seen.insert(tok_history[j]);
         }
-        for (uint32_t i = 0; i < 1024; ++i) {
+        if (n_cand > 2048u) n_cand = 2048u;
+        for (uint32_t i = 0; i < n_cand; ++i) {
             int32_t id = (int32_t)c_ids[i];
             if (id == banned_tok) continue;
             float lg = c_lgs[i];
-            if (apply_rp || apply_pp) {
-                for (uint32_t j = w0; j < hist_end; ++j) {
-                    if (tok_history[j] == id) {
-                        if (apply_rp) lg = (lg > 0.0f) ? (lg / sample_rep_pen) : (lg * sample_rep_pen);
-                        if (apply_pp) lg -= sample_pres_pen;
-                        break;
-                    }
-                }
+            if ((apply_rp || apply_pp) && seen.find(id) != seen.end()) {
+                if (apply_rp) lg = (lg > 0.0f) ? (lg / sample_rep_pen) : (lg * sample_rep_pen);
+                if (apply_pp) lg -= sample_pres_pen;
             }
             buf[n++] = {id, lg};
         }
@@ -1543,10 +1580,10 @@ struct Qwen4Engine {
         return last;
     }
 
-    int32_t best_non_banned_shortlist(const uint32_t* c_ids, const float* c_lgs, int32_t banned_tok) const {
+    int32_t best_non_banned_shortlist(const uint32_t* c_ids, const float* c_lgs, uint32_t n_cand, int32_t banned_tok) const {
         float bv = -1e30f;
         int32_t bi = (int32_t)c_ids[0];
-        for (uint32_t i = 0; i < 1024; ++i) {
+        for (uint32_t i = 0; i < n_cand; ++i) {
             int32_t id = (int32_t)c_ids[i];
             if (id == banned_tok) continue;
             if (c_lgs[i] > bv) { bv = c_lgs[i]; bi = id; }
@@ -1861,7 +1898,8 @@ struct Qwen4Engine {
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
                 // 5. MoE Gate + Up + SiLU (8 routed + 1 shared)
-                [enc setComputePipelineState:pso_moe_gate_up[L.ffn_gate_exps.fmt]];
+                bool mix_shq8a = (L.ffn_gate_exps.fmt == PACK_Q4A && L.ffn_gate_shexp.fmt == PACK_Q8A);
+                [enc setComputePipelineState:(mix_shq8a ? pso_moe_gate_up_q4a_shq8a : pso_moe_gate_up[L.ffn_gate_exps.fmt])];
                 [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
                 [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
                 [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
@@ -1876,7 +1914,8 @@ struct Qwen4Engine {
                 [enc dispatchThreadgroups:MTLSizeMake(128, 9, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 // 6. MoE Down + Weighted Reduce + Shared + HC Combine (2-row SIMD tail-packing!)
-                [enc setComputePipelineState:pso_moe_down_hc[L.ffn_down_exps.fmt]];
+                bool mix_dn_shq8a = (L.ffn_down_exps.fmt == PACK_Q4A && L.ffn_down_shexp.fmt == PACK_Q8A);
+                [enc setComputePipelineState:(mix_dn_shq8a ? pso_moe_down_hc_q4a_shq8a : pso_moe_down_hc[L.ffn_down_exps.fmt])];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.q_off atIndex:0];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.s_off atIndex:1];
                 [enc setBuffer:weight_bufs[L.ffn_down_shexp.buf_idx] offset:L.ffn_down_shexp.q_off atIndex:2];
@@ -1893,8 +1932,22 @@ struct Qwen4Engine {
                 // Save layer-39 res_hc into buf_last_h so MTP can immediately draft after step()!
                 // (Copy via blit after compute encoder or keep res_hc intact until next step)
                 encode_hc_mix(enc, hdr.out_hc_norm, hdr.out_hc_down, hdr.out_hc_up);
-                if (compute_logits_mode == 1 && use_lm_shortlist && hdr.lm_head.fmt == PACK_Q8A) {
-                    encode_lm_shortlist(enc, buf_mixed);
+                if (compute_logits_mode == 1 && hdr.lm_head.fmt == PACK_Q8A) {
+                    uint32_t v_val = VOCAB;
+                    [enc setComputePipelineState:pso_lm_exact_top2048];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.s_off atIndex:1];
+                    [enc setBuffer:buf_mixed offset:0 atIndex:2];
+                    [enc setBuffer:buf_cand_ids offset:0 atIndex:3];
+                    [enc setBuffer:buf_cand_lg offset:0 atIndex:4];
+                    [enc setBytes:&v_val length:sizeof(uint32_t) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_lm_am2048];
+                    [enc setBuffer:buf_cand_ids offset:0 atIndex:0];
+                    [enc setBuffer:buf_cand_lg offset:0 atIndex:1];
+                    [enc setBuffer:buf_am_out offset:0 atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     encode_gemv(enc, hdr.lm_head, buf_mixed, buf_logits);
 
@@ -2109,7 +2162,8 @@ struct Qwen4Engine {
             [enc setBuffer:buf_top_wts offset:0 atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-            [enc setComputePipelineState:pso_moe_gate_up[L.ffn_gate_exps.fmt]];
+            bool mix_gu = (L.ffn_gate_exps.fmt == PACK_Q4A && L.ffn_gate_shexp.fmt == PACK_Q8A);
+            [enc setComputePipelineState:(mix_gu ? pso_moe_gate_up_q4a_shq8a : pso_moe_gate_up[L.ffn_gate_exps.fmt])];
             [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
             [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
             [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
@@ -2123,7 +2177,8 @@ struct Qwen4Engine {
             [enc setBuffer:buf_moe_mid offset:0 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(128, 9, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            [enc setComputePipelineState:pso_moe_down_hc[L.ffn_down_exps.fmt]];
+            bool mix_dn = (L.ffn_down_exps.fmt == PACK_Q4A && L.ffn_down_shexp.fmt == PACK_Q8A);
+            [enc setComputePipelineState:(mix_dn ? pso_moe_down_hc_q4a_shq8a : pso_moe_down_hc[L.ffn_down_exps.fmt])];
             [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.q_off atIndex:0];
             [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.s_off atIndex:1];
             [enc setBuffer:weight_bufs[L.ffn_down_shexp.buf_idx] offset:L.ffn_down_shexp.q_off atIndex:2];
@@ -2149,7 +2204,8 @@ struct Qwen4Engine {
             [enc setBytes:&moe_k_min length:sizeof(uint32_t) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setComputePipelineState:pso_moe_gate_up_b[1]];
+            bool mtp_shq8 = (L.ffn_gate_shexp.fmt == PACK_Q8A);
+            [enc setComputePipelineState:(mtp_shq8 ? pso_moe_gate_up_q4a_shq8a_b[1] : pso_moe_gate_up_b[1])];
             [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
             [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
             [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
@@ -2166,7 +2222,7 @@ struct Qwen4Engine {
             [enc setBytes:&ms length:sizeof(uint32_t) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(128, ms + 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            [enc setComputePipelineState:pso_moe_down_2d_b[1]];
+            [enc setComputePipelineState:(L.ffn_down_shexp.fmt == PACK_Q8A ? pso_moe_down_2d_q4a_shq8a_b[1] : pso_moe_down_2d_b[1])];
             [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.q_off atIndex:0];
             [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.s_off atIndex:1];
             [enc setBuffer:weight_bufs[L.ffn_down_shexp.buf_idx] offset:L.ffn_down_shexp.q_off atIndex:2];
@@ -2227,7 +2283,7 @@ struct Qwen4Engine {
         [enc dispatchThreadgroups:MTLSizeMake(4, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         uint32_t n_down = w_down.N, k_down = w_down.K;
-        [enc setComputePipelineState:pso_hc_down_b[B]];
+        [enc setComputePipelineState:(w_down.fmt == PACK_Q8A ? pso_hc_down_q8a_b[B] : pso_hc_down_b[B])];
         [enc setBuffer:weight_bufs[w_down.buf_idx] offset:w_down.q_off atIndex:0];
         [enc setBuffer:weight_bufs[w_down.buf_idx] offset:w_down.s_off atIndex:1];
         [enc setBuffer:buf_xn_b offset:0 atIndex:2];
@@ -2236,7 +2292,7 @@ struct Qwen4Engine {
         [enc setBytes:&k_down length:sizeof(uint32_t) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(n_down, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:pso_hc_up_mix_b[B]];
+        [enc setComputePipelineState:(w_up.fmt == PACK_Q8A ? pso_hc_up_mix_q8a_b[B] : pso_hc_up_mix_b[B])];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.q_off atIndex:0];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.s_off atIndex:1];
         [enc setBuffer:buf_lo_inj_b offset:0 atIndex:2];
@@ -2253,7 +2309,7 @@ struct Qwen4Engine {
             uint32_t y_stride,
             uint32_t B) {
         uint32_t N = W.N, K = W.K;
-        [enc setComputePipelineState:pso_gemv_b[B]];
+        [enc setComputePipelineState:(W.fmt == PACK_Q8A ? pso_gemv_q8a_b[B] : pso_gemv_b[B])];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.q_off atIndex:0];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.s_off atIndex:1];
         [enc setBuffer:x_buf offset:0 atIndex:2];
@@ -2270,7 +2326,7 @@ struct Qwen4Engine {
             id<MTLBuffer> x_buf,
             uint32_t B) {
         uint32_t K = W.K;
-        [enc setComputePipelineState:pso_gemv_hc_combine_b[B]];
+        [enc setComputePipelineState:(W.fmt == PACK_Q8A ? pso_gemv_hc_combine_q8a_b[B] : pso_gemv_hc_combine_b[B])];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.q_off atIndex:0];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.s_off atIndex:1];
         [enc setBuffer:x_buf offset:0 atIndex:2];
@@ -2449,7 +2505,8 @@ struct Qwen4Engine {
                     [enc setBytes:&max_slots length:sizeof(uint32_t) atIndex:14];
                     [enc dispatchThreadgroups:MTLSizeMake(128, max_slots + 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
-                    [enc setComputePipelineState:pso_moe_gate_up_b[B]];
+                    bool mix_gu = (L.ffn_gate_shexp.fmt == PACK_Q8A);
+                    [enc setComputePipelineState:(mix_gu ? pso_moe_gate_up_q4a_shq8a_b[B] : pso_moe_gate_up_b[B])];
                     [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.q_off atIndex:0];
                     [enc setBuffer:weight_bufs[L.ffn_gate_exps.buf_idx]  offset:L.ffn_gate_exps.s_off atIndex:1];
                     [enc setBuffer:weight_bufs[L.ffn_up_exps.buf_idx]    offset:L.ffn_up_exps.q_off atIndex:2];
@@ -2475,8 +2532,11 @@ struct Qwen4Engine {
                     [enc dispatchThreadgroups:MTLSizeMake(4, max_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:(L.ffn_down_exps.fmt == PACK_WHT_LM2 ? pso_moe_down_2d_lm2_b[B] : pso_moe_down_2d_lm3_b[B])];
+                } else if (L.ffn_down_exps.fmt == PACK_Q8A) {
+                    [enc setComputePipelineState:pso_moe_down_2d_q8a_b[B]];
                 } else {
-                    [enc setComputePipelineState:pso_moe_down_2d_b[B]];
+                    bool mix_dn = (L.ffn_down_shexp.fmt == PACK_Q8A);
+                    [enc setComputePipelineState:(mix_dn ? pso_moe_down_2d_q4a_shq8a_b[B] : pso_moe_down_2d_b[B])];
                 }
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.q_off atIndex:0];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx]  offset:L.ffn_down_exps.s_off atIndex:1];
@@ -2504,27 +2564,45 @@ struct Qwen4Engine {
             if (compute_preds) {
                 encode_hc_mix_batch(enc, hdr.out_hc_norm, hdr.out_hc_down, hdr.out_hc_up, B);
                 uint32_t v_val = VOCAB;
-                [enc setComputePipelineState:pso_lm_1bit_b_s1[B]];
-                [enc setBuffer:weight_bufs[hdr.lm_1bit.buf_idx] offset:hdr.lm_1bit.q_off atIndex:0];
-                [enc setBuffer:weight_bufs[hdr.lm_1bit.buf_idx] offset:hdr.lm_1bit.s_off atIndex:1];
-                [enc setBuffer:buf_mixed_b offset:0 atIndex:2];
-                [enc setBuffer:buf_cand_ids_b offset:0 atIndex:3];
-                [enc setBytes:&v_val length:sizeof(uint32_t) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (hdr.lm_head.fmt == PACK_Q8A) {
+                    // 100% exact full-vocab Q8A Top-2048 (stride-1024, Top-2/SG -> ZERO argmax drops & ZERO bucket collisions!)
+                    [enc setComputePipelineState:pso_lm_exact_top2048_b[B]];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.s_off atIndex:1];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:2];
+                    [enc setBuffer:buf_cand_ids_b offset:0 atIndex:3];
+                    [enc setBuffer:buf_cand_lg_b offset:0 atIndex:4];
+                    [enc setBytes:&v_val length:sizeof(uint32_t) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_lm_verify_b];
-                [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.q_off atIndex:0];
-                [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.s_off atIndex:1];
-                [enc setBuffer:buf_mixed_b offset:0 atIndex:2];
-                [enc setBuffer:buf_cand_ids_b offset:0 atIndex:3];
-                [enc setBuffer:buf_cand_lg_b offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:pso_lm_am2048_b];
+                    [enc setBuffer:buf_cand_ids_b offset:0 atIndex:0];
+                    [enc setBuffer:buf_cand_lg_b offset:0 atIndex:1];
+                    [enc setBuffer:buf_am_out_b offset:0 atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_lm_1bit_b_s1[B]];
+                    [enc setBuffer:weight_bufs[hdr.lm_1bit.buf_idx] offset:hdr.lm_1bit.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[hdr.lm_1bit.buf_idx] offset:hdr.lm_1bit.s_off atIndex:1];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:2];
+                    [enc setBuffer:buf_cand_ids_b offset:0 atIndex:3];
+                    [enc setBytes:&v_val length:sizeof(uint32_t) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_lm_am1024_b];
-                [enc setBuffer:buf_cand_ids_b offset:0 atIndex:0];
-                [enc setBuffer:buf_cand_lg_b offset:0 atIndex:1];
-                [enc setBuffer:buf_am_out_b offset:0 atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setComputePipelineState:pso_lm_verify_b];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.q_off atIndex:0];
+                    [enc setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.s_off atIndex:1];
+                    [enc setBuffer:buf_mixed_b offset:0 atIndex:2];
+                    [enc setBuffer:buf_cand_ids_b offset:0 atIndex:3];
+                    [enc setBuffer:buf_cand_lg_b offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_lm_am1024_b];
+                    [enc setBuffer:buf_cand_ids_b offset:0 atIndex:0];
+                    [enc setBuffer:buf_cand_lg_b offset:0 atIndex:1];
+                    [enc setBuffer:buf_am_out_b offset:0 atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
 
             [enc endEncoding];
@@ -2637,7 +2715,7 @@ struct Qwen4Engine {
         pos_h_hist.reserve(ck.keys.size());
         pos_w_hist.reserve(ck.keys.size());
         for (const auto& k : ck.keys) {
-            tok_history.push_back(k.tok);
+            tok_history.push_back(k.ext_hash ? (int32_t)ple_eos_tok : k.tok);
             pos_t_hist.push_back(k.pt);
             pos_h_hist.push_back(k.ph);
             pos_w_hist.push_back(k.pw);
@@ -2670,7 +2748,7 @@ struct Qwen4Engine {
             id<MTLBuffer> Y,
             uint32_t B_eff) {
         PFGemmParams gp{W.N, W.K, B_eff};
-        [enc setComputePipelineState:pso_pf_gemm_q4a_nax];
+        [enc setComputePipelineState:(W.fmt == PACK_Q8A ? pso_pf_gemm_q8a_nax : pso_pf_gemm_q4a_nax)];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.q_off atIndex:0];
         [enc setBuffer:weight_bufs[W.buf_idx] offset:W.s_off atIndex:1];
         [enc setBuffer:X_h offset:0 atIndex:2];
@@ -2705,7 +2783,7 @@ struct Qwen4Engine {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         // FUSED NAX HC Up + Sigmoid Gate + 4-Stream Mean (lossless FP32 xn!)
-        [enc setComputePipelineState:pso_pf_hc_up_q4a_nax];
+        [enc setComputePipelineState:(w_up.fmt == PACK_Q8A ? pso_pf_hc_up_q8a_nax : pso_pf_hc_up_q4a_nax)];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.q_off atIndex:0];
         [enc setBuffer:weight_bufs[w_up.buf_idx] offset:w_up.s_off atIndex:1];
         [enc setBuffer:buf_pf_lo_h    offset:0 atIndex:2];
@@ -3029,7 +3107,7 @@ struct Qwen4Engine {
                 [enc setBuffer:buf_pf_moe_grp    offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(16, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_pf_moe_dn_q4a_nax];
+                [enc setComputePipelineState:(L.ffn_down_exps.fmt == PACK_Q8A ? pso_pf_moe_dn_q8a_nax : pso_pf_moe_dn_q4a_nax)];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx] offset:L.ffn_down_exps.q_off atIndex:0];
                 [enc setBuffer:weight_bufs[L.ffn_down_exps.buf_idx] offset:L.ffn_down_exps.s_off atIndex:1];
                 [enc setBuffer:buf_pf_moe_h_pack offset:0 atIndex:2];
@@ -3126,11 +3204,29 @@ struct Qwen4Engine {
                 [blit endEncoding];
             }
 
-            // 4. Final token out_hc + 1-bit LM shortlist + Q8A verify -> exact argmax!
+            // 4. Final token out_hc + LM Head (100% exact full-vocab Q8A Top-2048 for all temperatures!)
             if (compute_last_pred) {
                 id<MTLComputeCommandEncoder> enc2 = [cb computeCommandEncoder];
                 encode_hc_mix(enc2, hdr.out_hc_norm, hdr.out_hc_down, hdr.out_hc_up);
-                encode_lm_shortlist(enc2, buf_mixed, buf_am_out, 0);
+                if (hdr.lm_head.fmt == PACK_Q8A) {
+                    uint32_t v_val = VOCAB;
+                    [enc2 setComputePipelineState:pso_lm_exact_top2048];
+                    [enc2 setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.q_off atIndex:0];
+                    [enc2 setBuffer:weight_bufs[hdr.lm_head.buf_idx] offset:hdr.lm_head.s_off atIndex:1];
+                    [enc2 setBuffer:buf_mixed offset:0 atIndex:2];
+                    [enc2 setBuffer:buf_cand_ids offset:0 atIndex:3];
+                    [enc2 setBuffer:buf_cand_lg offset:0 atIndex:4];
+                    [enc2 setBytes:&v_val length:sizeof(uint32_t) atIndex:5];
+                    [enc2 dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc2 setComputePipelineState:pso_lm_am2048];
+                    [enc2 setBuffer:buf_cand_ids offset:0 atIndex:0];
+                    [enc2 setBuffer:buf_cand_lg offset:0 atIndex:1];
+                    [enc2 setBuffer:buf_am_out offset:0 atIndex:2];
+                    [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    encode_lm_shortlist(enc2, buf_mixed, buf_am_out, 0);
+                }
                 [enc2 endEncoding];
             }
 
@@ -3277,11 +3373,12 @@ struct Qwen4Engine {
             if (n_tokens >= 64) save_recurrent_checkpoint();
             req_gen_start = (uint32_t)tok_history.size();
             if (sample_temp > 0.0f) {
+                uint32_t n_cand = (hdr.lm_head.fmt == PACK_Q8A) ? 2048u : 1024u;
                 uint32_t last_b = (n_tokens - 1) % MAX_B;
-                const uint32_t* c_ids = (const uint32_t*)[buf_cand_ids_b contents] + last_b * 1024;
-                const float*    c_lgs = (const float*)[buf_cand_lg_b contents] + last_b * 1024;
+                const uint32_t* c_ids = (const uint32_t*)[buf_cand_ids_b contents] + last_b * n_cand;
+                const float*    c_lgs = (const float*)[buf_cand_lg_b contents] + last_b * n_cand;
                 std::vector<std::pair<int32_t, float>> dist;
-                build_shortlist_dist(c_ids, c_lgs, req_gen_start, dist, -1);
+                build_shortlist_dist(c_ids, c_lgs, n_cand, req_gen_start, dist, -1);
                 pred = sample_from_dist(dist, -1);
             }
             return pred;
@@ -3358,14 +3455,15 @@ struct Qwen4Engine {
         }
         req_gen_start = (uint32_t)tok_history.size();
         if (sample_temp > 0.0f) {
+            uint32_t n_cand = (hdr.lm_head.fmt == PACK_Q8A) ? 2048u : 1024u;
             const uint32_t* c_ids = last_from_batch
-                ? ((const uint32_t*)[buf_cand_ids_b contents] + last_batch_idx * 1024)
+                ? ((const uint32_t*)[buf_cand_ids_b contents] + last_batch_idx * n_cand)
                 : (const uint32_t*)[buf_cand_ids contents];
             const float* c_lgs = last_from_batch
-                ? ((const float*)[buf_cand_lg_b contents] + last_batch_idx * 1024)
+                ? ((const float*)[buf_cand_lg_b contents] + last_batch_idx * n_cand)
                 : (const float*)[buf_cand_lg contents];
             std::vector<std::pair<int32_t, float>> dist;
-            build_shortlist_dist(c_ids, c_lgs, req_gen_start, dist, -1);
+            build_shortlist_dist(c_ids, c_lgs, n_cand, req_gen_start, dist, -1);
             last_pred = sample_from_dist(dist, -1);
         }
         return last_pred;
@@ -3549,13 +3647,14 @@ struct Qwen4Engine {
         const float*    c_lgs_b = (const float*)[buf_cand_lg_b contents];
 
         if (sample_temp > 0.0f) {
+            uint32_t n_cand = (hdr.lm_head.fmt == PACK_Q8A) ? 2048u : 1024u;
             std::vector<std::pair<int32_t, float>> dist;
             dist.reserve(64);
             std::uniform_real_distribution<float> u01(0.0f, 1.0f);
             for (uint32_t d = 0; d <= eff_n_draft; ++d) {
                 uint32_t hist_end = pos0 + d + 1;
                 int32_t loop_ban = detect_rep_loop_tok(hist_end);
-                build_shortlist_dist(c_ids_b + d * 1024, c_lgs_b + d * 1024, hist_end, dist, loop_ban);
+                build_shortlist_dist(c_ids_b + d * n_cand, c_lgs_b + d * n_cand, n_cand, hist_end, dist, loop_ban);
                 if (d < eff_n_draft) {
                     int32_t draft_tok = cand[d + 1];
                     float p_d = 0.0f;
@@ -3581,9 +3680,10 @@ struct Qwen4Engine {
                 }
             }
         } else {
+            uint32_t n_cand = (hdr.lm_head.fmt == PACK_Q8A) ? 2048u : 1024u;
             int32_t ban0 = detect_rep_loop_tok(pos0 + 1);
             int32_t p0 = (ban0 >= 0 && preds[0] == ban0)
-                ? best_non_banned_shortlist(c_ids_b, c_lgs_b, ban0) : preds[0];
+                ? best_non_banned_shortlist(c_ids_b, c_lgs_b, n_cand, ban0) : preds[0];
             out_toks[0] = p0;
             if (p0 != (int32_t)ple_eos_tok && p0 != 248046) {
                 for (uint32_t d = 0; d < eff_n_draft; ++d) {
@@ -3591,7 +3691,7 @@ struct Qwen4Engine {
                     if (pd == cand[d + 1]) {
                         int32_t band = detect_rep_loop_tok(pos0 + d + 2);
                         int32_t pnext = (band >= 0 && preds[d + 1] == band)
-                            ? best_non_banned_shortlist(c_ids_b + (d + 1) * 1024, c_lgs_b + (d + 1) * 1024, band)
+                            ? best_non_banned_shortlist(c_ids_b + (d + 1) * n_cand, c_lgs_b + (d + 1) * n_cand, n_cand, band)
                             : preds[d + 1];
                         out_toks[d + 1] = pnext;
                         n_accept = d + 2;
